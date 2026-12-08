@@ -21,7 +21,7 @@ from datetime import datetime
 # ======================= НАСТРОЙКИ =======================
 TG_TOKEN = ""            # токен бота от @BotFather (см. инструкцию). Пусто = без Telegram
 INTERVAL = 2             # секунд между обновлениями
-FULL_EVERY = 300         # раз в N секунд скачивать линию целиком (остальное — только изменения)
+FULL_EVERY = 900         # раз в N секунд скачивать линию целиком (остальное — только изменения)
 LEAGUE_FILTER = []       # части названий лиг, напр. ["Англия", "Испания"]; пусто = все
 SKIP_WORDS = ["кибер", "esports", "fifa", "симуляция"]  # такие «лиги» пропускаем
 
@@ -41,6 +41,7 @@ UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.
 FALLBACK_HOSTS = ["https://line01i.bkfon-resources.com", "https://line02i.bkfon-resources.com",
                   "https://line52w.bk6bba-resources.com", "https://line11w.bkfon-resources.com"]
 F_P1, F_X, F_P2 = 921, 922, 923
+CYBER_NICK = re.compile(r"\([A-Za-z0-9_.\- ]{3,}\)")
 TOTAL_PAIRS = [(930, 931), (1696, 1697), (1727, 1728), (1730, 1731), (1733, 1734)]
 C = {"r": "\033[91m", "g": "\033[92m", "y": "\033[93m", "b": "\033[94m",
      "m": "\033[95m", "c": "\033[96m", "x": "\033[0m", "B": "\033[1m"}
@@ -167,6 +168,8 @@ class Line:
         for e in self.events.values():
             if e.get("parentId") or e.get("sportId") not in segs:
                 continue
+            if CYBER_NICK.search(str(e.get("team1", ""))) or CYBER_NICK.search(str(e.get("team2", ""))):
+                continue   # киберфутбол: «Италия (Henry)»
             place = e.get("place")
             if place is not None and str(place).lower() != "live":
                 continue
@@ -547,6 +550,26 @@ def hl_probe():
     print("Покажите начало файла командой:  head -c 2500 hl_probe.json")
 
 
+def dump():
+    """Показывает сырые данные нескольких live-матчей — чтобы найти поле с минутой."""
+    feed, line = Feed(), Line()
+    d, full = feed.fetch()
+    line.apply(d, full)
+    ms = line.matches()[:4]
+    out = []
+    for m in ms:
+        e = line.events.get(m["id"], {})
+        mi = line.miscs.get(m["id"], {})
+        kids = [(k.get("name"), line.miscs.get(k["id"])) for k in line.events.values() if k.get("parentId") == m["id"]][:3]
+        rec = {"event": {k: v for k, v in e.items() if k not in ("sortOrder",)}, "misc": mi, "kids": kids}
+        out.append(rec)
+        print(f"\n== {m['t1']} – {m['t2']}")
+        print("misc:", json.dumps(mi, ensure_ascii=False))
+        print("event:", json.dumps({k: e.get(k) for k in ("place", "level", "kind", "rootKind", "startTime", "name")}, ensure_ascii=False))
+    with open(os.path.join(DIR, "fonbet_dump.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=1)
+
+
 def apply_cfg():
     global TG_TOKEN
     TG_TOKEN = load_cfg().get("token") or TG_TOKEN
@@ -556,6 +579,6 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     apply_cfg()
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe}.get(cmd, run)()
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "dump": dump}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
