@@ -45,8 +45,28 @@ CYBER_NICK = re.compile(r"\([A-Za-z0-9_.\- ]{3,}\)")
 TOTAL_PAIRS = [(930, 931), (1696, 1697), (1727, 1728), (1730, 1731), (1733, 1734)]
 C = {"r": "\033[91m", "g": "\033[92m", "y": "\033[93m", "b": "\033[94m",
      "m": "\033[95m", "c": "\033[96m", "x": "\033[0m", "B": "\033[1m"}
-KIND_COLOR = {"ГОЛ": "g", "ТБ": "y", "ТМ": "b", "УГЛОВЫЕ": "r", "КЭФ": "c"}
-EMOJI = {"ГОЛ": "⚽", "ТБ": "📈", "ТМ": "📉", "УГЛОВЫЕ": "🚩", "КЭФ": "💥"}
+KIND_COLOR = {"УДАЛЕНИЕ": "y", "ГОЛ": "g", "ТБ": "y", "ТМ": "b", "УГЛОВЫЕ": "r", "КЭФ": "c"}
+EMOJI = {"УДАЛЕНИЕ": "🟥", "ГОЛ": "⚽", "ТБ": "📈", "ТМ": "📉", "УГЛОВЫЕ": "🚩", "КЭФ": "💥"}
+
+
+def match_minute(m, now=None):
+    """Минута матча из таймера Фонбета: timerSeconds на момент timerUpdateTimestampMsec."""
+    now = time.time() if now is None else now
+    comment = str(m.get("comment", "")).lower()
+    if "перерыв" in comment:
+        return 45
+    sec, ts = m.get("timerSeconds"), m.get("timerUpdateTimestampMsec")
+    if sec is not None and ts and m.get("timerDirection", 1) == 1:
+        el = (int(sec) + max(0.0, now - ts / 1000)) / 60
+        if int(sec) >= 2700 or el <= 50:      # таймер 2-го тайма или ещё 1-й тайм
+            minute = int(el) + 1
+        else:                                  # таймер идёт с начала матча: минус перерыв
+            minute = max(46, int(el - 15) + 1)
+        return min(minute, 98)
+    if sec:
+        return int(sec) // 60
+    mm = re.search(r"(\d+)\s*(?:мин|')", comment)
+    return int(mm.group(1)) if mm else 0
 
 
 def load_cfg():
@@ -176,12 +196,7 @@ class Line:
             m = self.miscs.get(e["id"])
             if not m:
                 continue
-            minute = None
-            if m.get("timerSeconds") is not None:
-                minute = int(m["timerSeconds"]) // 60
-            else:
-                mm = re.search(r"(\d+)\s*(?:мин|')", str(m.get("comment", "")))
-                minute = int(mm.group(1)) if mm else 0
+            minute = match_minute(m)
             c1 = c2 = None
             for ch in children.get(e["id"], []):
                 if "углов" in str(ch.get("name", "")).lower():
@@ -205,6 +220,7 @@ class Line:
                 "c1": c1, "c2": c2, "p1": odd(F_P1), "x": odd(F_X), "p2": odd(F_P2),
                 "tline": tline, "tover": tover, "tunder": tunder,
                 "blocked": str(b.get("state", "")).lower() == "blocked",
+                "rc": str(m.get("rc") or ""),
             })
         return out
 
@@ -323,6 +339,11 @@ class Scanner:
                              m["s1"], m["s2"], m["c1"], m["c2"]))
             m["tick"] = tick
             self.last[mid] = m
+
+            # --- УДАЛЕНИЕ: кэфы после красной — с чистого листа ---
+            if prev and m["rc"] != prev.get("rc", "") and m["rc"]:
+                self.signal(m, "УДАЛЕНИЕ", f"Красные карточки: {m['rc']}", side=m["rc"])
+                h.clear()
 
             # --- ГОЛ ---
             if prev and (m["s1"], m["s2"]) != (prev["s1"], prev["s2"]):
