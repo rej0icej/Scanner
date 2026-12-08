@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.db
+*_cfg.json
+*_probe.json
+fonbet_dump.json
