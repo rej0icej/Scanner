@@ -49,13 +49,17 @@ KIND_COLOR = {"УДАЛЕНИЕ": "y", "ГОЛ": "g", "ТБ": "y", "ТМ": "b", 
 EMOJI = {"УДАЛЕНИЕ": "🟥", "ГОЛ": "⚽", "ТБ": "📈", "ТМ": "📉", "УГЛОВЫЕ": "🚩", "КЭФ": "💥"}
 
 
-def match_minute(m, now=None):
+def match_minute(m, now=None, start=None):
     """Минута матча из таймера Фонбета: timerSeconds на момент timerUpdateTimestampMsec."""
     now = time.time() if now is None else now
     comment = str(m.get("comment", "")).lower()
     if "перерыв" in comment:
         return 45
     sec, ts = m.get("timerSeconds"), m.get("timerUpdateTimestampMsec")
+    if sec is not None and m.get("timerDirection") == 0:   # таймер остановлен
+        if start and now - start < 40 * 60:
+            return 0                            # матч ещё не начался
+        return 45 if int(sec) < 2700 else min(int(sec) // 60, 98)   # перерыв / пауза
     if sec is not None and ts and m.get("timerDirection", 1) == 1:
         el = (int(sec) + max(0.0, now - ts / 1000)) / 60
         if int(sec) >= 2700 or el <= 50:      # таймер 2-го тайма или ещё 1-й тайм
@@ -196,7 +200,7 @@ class Line:
             m = self.miscs.get(e["id"])
             if not m:
                 continue
-            minute = match_minute(m)
+            minute = match_minute(m, start=e.get("startTime"))
             c1 = c2 = None
             for ch in children.get(e["id"], []):
                 if "углов" in str(ch.get("name", "")).lower():
