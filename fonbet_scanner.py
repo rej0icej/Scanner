@@ -4,6 +4,8 @@
 LIVE-сканер v2: линия Фонбета каждые 2 секунды, своя база SQLite, сигналы в Telegram.
 Без платных API и лимитов. Только стандартный Python 3 (a-Shell на iOS, Termux, ПК).
 
+  python3 fonbet_scanner.py setup    — ввести токен Telegram и ключ Highlightly (один раз)
+  python3 fonbet_scanner.py hl       — разведка Highlightly (сохранит hl_probe.json)
   python3 fonbet_scanner.py test     — проверка: видит ли матчи + тест Telegram
   python3 fonbet_scanner.py          — запуск сканера
   python3 fonbet_scanner.py report   — сколько сигналов зашло (по своей базе)
@@ -12,7 +14,7 @@ LIVE-сканер v2: линия Фонбета каждые 2 секунды, �
 КЭФ (падение кэфа на победу без гола = букмекер видит давление),
 ТБ (тотал больше: падает кэф на ТБ без гола), ТМ (пустая игра).
 """
-import gzip, json, os, queue, re, sqlite3, sys, threading, time, urllib.parse, urllib.request
+import gzip, json, os, queue, re, sqlite3, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from collections import deque
 from datetime import datetime
 
@@ -482,9 +484,78 @@ def report():
     print(f"В базе записей: {n}")
 
 
+def setup():
+    cfg = load_cfg()
+    print("Настройка. Enter — оставить как есть.\n")
+    t = input(f"Токен Telegram-бота{' (уже задан)' if cfg.get('token') else ''}: ").strip()
+    if t:
+        if ":" in t:
+            cfg["token"] = t
+            cfg.pop("chat_id", None)
+        else:
+            print(f"{C['y']}Это не похоже на токен бота (вид 123456:ABC...). Не сохраняю.{C['x']}")
+    k = input(f"Ключ Highlightly{' (уже задан)' if cfg.get('hl_key') else ''}: ").strip()
+    if k:
+        cfg["hl_key"] = k
+    save_cfg(cfg)
+    print(f"{C['g']}Сохранено (только на этом телефоне, в fonbet_cfg.json).{C['x']}")
+
+
+HL_BASE = "https://soccer.highlightly.net"
+
+
+def hl_get(path, key):
+    req = urllib.request.Request(HL_BASE + path, headers={
+        "x-rapidapi-key": key, "Accept": "application/json", "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            hdr = {k: v for k, v in r.headers.items() if "limit" in k.lower() or "remaining" in k.lower()}
+            return r.status, hdr, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, {}, e.read().decode("utf-8", "replace")[:2000]
+    except Exception as e:
+        return 0, {}, f"ошибка соединения: {e}"
+
+
+def hl_probe():
+    """Сохраняет образцы ответов Highlightly (без ключа) — чтобы точно написать разбор."""
+    key = load_cfg().get("hl_key")
+    if not key:
+        print("Сначала: python3 fonbet_scanner.py setup  (ввести ключ Highlightly)")
+        return
+    today = datetime.now().strftime("%Y-%m-%d")
+    out, match_id = {}, None
+    for path in (f"/matches?date={today}&limit=5", f"/matches?date={today}&timezone=Europe/Moscow&limit=5"):
+        code, hdr, body = hl_get(path, key)
+        print(f"  {path} → {code}  {hdr}")
+        out[path] = {"code": code, "headers": hdr, "body": body[:20000]}
+        if code == 200 and not match_id:
+            try:
+                d = json.loads(body)
+                items = d.get("data", d) if isinstance(d, dict) else d
+                match_id = items[0].get("id") if items else None
+            except Exception:
+                pass
+    if match_id:
+        for path in (f"/matches/{match_id}", f"/statistics/{match_id}"):
+            code, hdr, body = hl_get(path, key)
+            print(f"  {path} → {code}  {hdr}")
+            out[path] = {"code": code, "headers": hdr, "body": body[:20000]}
+    with open(os.path.join(DIR, "hl_probe.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=1)
+    print(f"Потрачено запросов: {len(out)}. Сохранено в hl_probe.json")
+    print("Покажите начало файла командой:  head -c 2500 hl_probe.json")
+
+
+def apply_cfg():
+    global TG_TOKEN
+    TG_TOKEN = load_cfg().get("token") or TG_TOKEN
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    apply_cfg()
     try:
-        {"test": test, "report": report}.get(cmd, run)()
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
