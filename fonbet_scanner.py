@@ -1775,7 +1775,7 @@ class SetHistory:
                        f"{' (' + pn + ')' if pn else ''}: {where} {c[1]} таких матчей, следующий сет брал "
                        f"{who} в {pct(rate)} (обычно {pct(usual)}), {other} — в {pct(1 - rate)}")
         last = seq[-1]
-        padj, pwhy = self.player_ladder(t)
+        padj, pwhy = self.player_ladder(t) if TT_PLAYER_LADDER else (0.0, [])
         adj += padj
         why += [f"лесенка игрока: {x}" for x in pwhy]
         done_pl = {x.split(" после")[0] for x in pwhy}
@@ -1889,6 +1889,8 @@ class SetHistory:
             f"Лесенки: пока мало матчей в базе (нужно от {TT_LEAGUE_MIN} в лиге)."
 
 
+TT_PLAYER_LADDER = False   # лесенки игроков и очных встреч — выключены (копятся, но в расчёт и чат не идут)
+TT_FINAL_LADDER = False    # итоговая лесенка и строка «🧮 Итог» — выключены, вместо них «Вероятный ход»
 PL_DEPTH, PL_MIN, PL_MAX_ADJ = 3, 8, 0.10
 H2H_MIN = 4             # очная лесенка пары — от стольких их случаев   # лесенка игрока: до 3 прошлых сетов, от 8 его случаев
 TT_LEAGUE_MIN = 20       # своя статистика лиги — от стольких матчей с таким же ходом сетов
@@ -2870,7 +2872,7 @@ class TTScanner:
                 for d in decs:
                     d["lg"] = lg
                     lad_gate(self.db, d, t["done"], lg)
-                    fr = self.final_row(t, d)
+                    fr = self.final_row(t, d) if TT_FINAL_LADDER else None
                     if fr:
                         finals.append(fr)
                 all_decs = decs                          # для статистики и итогов — все, и тотал тоже
@@ -2935,9 +2937,21 @@ class TTScanner:
                     rows.insert(0, "👉 По сетам: " + " · ".join(
                         f"{d['key'][1]}-й{' (идёт)' if len(d['key']) > 3 else ''} — {(t['t1'] if d['key'][2] == 1 else t['t2']).split()[0]} {pct(d['p'])} {DEC_ICON[d['lvl']][:1]}"
                         for d in setd))
-                fl = self.final_ladder(t, pr)
+                fl = self.final_ladder(t, pr) if TT_FINAL_LADDER else None
                 if fl:
                     rows.insert(1 if setd else 0, fl)
+                elif setd:
+                    # вероятный ход матча: текущие сеты + выбор по каждому следующему, пока кто-то не наберёт нужное
+                    path, a1, a2, need = [("П1" if x > y else "П2") for x, y in t["done"]], t["s1"], t["s2"], t.get("need", 3)
+                    fut_path = []
+                    for d in setd:
+                        if a1 >= need or a2 >= need:
+                            break
+                        w1 = d["key"][2] == 1
+                        a1, a2 = a1 + w1, a2 + (not w1)
+                        fut_path.append("П1" if w1 else "П2")
+                    if fut_path:
+                        rows.insert(1, f"🪜 Вероятный ход: {' '.join(path)}{' · ' if path else ''}[{' '.join(fut_path)}] → {a1}:{a2}")
                 near = [d for d in decs if d["key"][0] != "set" or d["key"][1] in (t["cur_no"], t["cur_no"] + 1)]
                 best = act0[0] if act0 else (max(near or decs, key=lambda d: d["p"]) if decs else None)
                 if best and not act0:
@@ -2956,7 +2970,7 @@ class TTScanner:
                 lad = self.hist.ladder(t)
                 if lad:
                     rows.append(lad)
-                _, plad = self.hist.player_ladder(t)
+                plad = self.hist.player_ladder(t)[1] if TT_PLAYER_LADDER else []
                 if plad:
                     rows.append("🪜 По игрокам (В — взял сет, П — проиграл):\n   " + "\n   ".join(plad))
                 text = (f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, идёт {t['cur_no']}-й"
