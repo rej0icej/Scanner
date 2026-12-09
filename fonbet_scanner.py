@@ -4990,6 +4990,8 @@ def render_board(sc, tt, feed):
 
 def bot_answer(text, sc, tt):
     q = text.strip().lower().lstrip("/")
+    if " " not in q and "@" in q:
+        q = q.split("@", 1)[0]          # «/odds@myttscan_bot» в группе → «odds»
     if q in ("кибер", "киберфутбол", "cyber"):
         return CY_REF[0].report() if CY_REF else "🎮 Киберфутбол выключен (включить: setup → виды спорта → кибер)."
     if q in ("", "start", "help", "помощь", "?"):
