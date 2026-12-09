@@ -5,23 +5,24 @@ Live-сканеры футбольных матчей для iPhone (a-Shell), �
 | Файл | Источник | Что даёт |
 |---|---|---|
 | `sofa_scanner.py` | Sofascore (нужен VPN) | xG, удары, моменты, график давления, угловые, кэфы, value-модель |
-| `fonbet_scanner.py` | Фонбет (без VPN) | счёт, угловые, кэфы каждые 2 с |
+| `fonbet_scanner.py` | Фонбет (без VPN) + Highlightly | счёт, угловые, кэфы каждые 2 с; xG и удары из Highlightly; value-модель и журнал ставок |
 
 ## Установка или обновление в a-Shell
 
 ```
 cd ~/Documents
-curl -L -o sofa_scanner.py https://raw.githubusercontent.com/rej0icej/Scanner/scanners/sofa_scanner.py
-wc -l sofa_scanner.py
+curl -L -o fonbet_scanner.py https://raw.githubusercontent.com/rej0icej/Scanner/scanners/fonbet_scanner.py
 ```
+
+Sofascore блокирует запросы не из браузера (403), поэтому основной — `fonbet_scanner.py`.
 
 ## Команды
 
 ```
-python3 sofa_scanner.py setup    # токен Telegram и банк (один раз)
-python3 sofa_scanner.py test     # проверка
-python3 sofa_scanner.py          # запуск
-python3 sofa_scanner.py report   # ROI, CLV, заходы сигналов
+python3 fonbet_scanner.py setup    # токен Telegram, ключ Highlightly, банк (один раз)
+python3 fonbet_scanner.py test     # проверка
+python3 fonbet_scanner.py          # запуск
+python3 fonbet_scanner.py report   # заходы сигналов, ROI и CLV value-ставок
 ```
 
-Токен и банк хранятся только на телефоне (`sofa_cfg.json`), в репозиторий не попадают.
+Токен и банк хранятся только на телефоне (`fonbet_cfg.json`), в репозиторий не попадают.

@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-LIVE-сканер v2: линия Фонбета каждые 2 секунды, своя база SQLite, сигналы в Telegram.
+LIVE-сканер v5: линия Фонбета каждые 2 с + статистика Highlightly (xG, удары) + value-модель.
 Без платных API и лимитов. Только стандартный Python 3 (a-Shell на iOS, Termux, ПК).
 
   python3 fonbet_scanner.py setup    — ввести токен Telegram и ключ Highlightly (один раз)
   python3 fonbet_scanner.py hl       — разведка Highlightly (сохранит hl_probe.json)
   python3 fonbet_scanner.py test     — проверка: видит ли матчи + тест Telegram
   python3 fonbet_scanner.py          — запуск сканера
-  python3 fonbet_scanner.py report   — сколько сигналов зашло (по своей базе)
+  python3 fonbet_scanner.py report   — заходы сигналов + ROI и CLV value-ставок (на бумаге)
 
 Сигналы: ГОЛ, УГЛОВЫЕ (серия угловых у не выигрывающей команды),
 КЭФ (падение кэфа на победу без гола = букмекер видит давление),
-ТБ (тотал больше: падает кэф на ТБ без гола), ТМ (пустая игра).
+ТБ (тотал больше: падает кэф на ТБ без гола), ТМ (пустая игра), УДАЛЕНИЕ,
+VALUE (модель по xG Highlightly считает, что кэф Фонбета выше справедливого).
 """
-import gzip, json, os, queue, re, sqlite3, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import difflib, math, gzip, json, os, queue, re, sqlite3, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 
 # ======================= НАСТРОЙКИ =======================
 TG_TOKEN = ""            # токен бота от @BotFather (см. инструкцию). Пусто = без Telegram
@@ -31,6 +32,20 @@ ODDS_RANGE = (1.30, 8.0)
 TB_MIN, TB_MAX, TB_MAX_GOALS, TB_DROP, TB_WINDOW = 50, 80, 1, 8, 300   # кэф ТБ упал на 8% за 5 мин
 TM_MIN, TM_MAX_GOALS, TM_MAX_CORNERS = 65, 1, 4
 COOLDOWN = 600           # тот же сигнал по матчу не чаще раза в 10 мин
+
+# --- Highlightly (статистика) ---
+HL_DAILY = 90            # не больше N запросов в день (бесплатно 100)
+HL_STATS_GAP = 600       # статистику одного матча — не чаще раза в 10 мин (у них обновление раз в 5)
+HL_SCAN_EVERY = 900      # раз в 15 мин сам смотрит самый интересный матч (если хватает лимита)
+
+# --- VALUE-модель ---
+BANK = 10000             # банк (меняется через setup)
+EV_MIN = 6               # сообщать, если ожидаемая доходность >= 6%
+VALUE_ODDS = (1.40, 4.00)
+VALUE_MIN, VALUE_MAX = 15, 85
+BLEND = 0.5              # доля модели в оценке, остальное — рынок
+PRIOR_GOALS, PRIOR_W = 2.6, 30
+KELLY_FRAC, MAX_STAKE = 0.25, 0.02
 # =========================================================
 
 DIR = os.path.dirname(os.path.abspath(__file__))
@@ -45,8 +60,8 @@ CYBER_NICK = re.compile(r"\([A-Za-z0-9_.\- ]{3,}\)")
 TOTAL_PAIRS = [(930, 931), (1696, 1697), (1727, 1728), (1730, 1731), (1733, 1734)]
 C = {"r": "\033[91m", "g": "\033[92m", "y": "\033[93m", "b": "\033[94m",
      "m": "\033[95m", "c": "\033[96m", "x": "\033[0m", "B": "\033[1m"}
-KIND_COLOR = {"УДАЛЕНИЕ": "y", "ГОЛ": "g", "ТБ": "y", "ТМ": "b", "УГЛОВЫЕ": "r", "КЭФ": "c"}
-EMOJI = {"УДАЛЕНИЕ": "🟥", "ГОЛ": "⚽", "ТБ": "📈", "ТМ": "📉", "УГЛОВЫЕ": "🚩", "КЭФ": "💥"}
+KIND_COLOR = {"VALUE": "g", "УДАЛЕНИЕ": "y", "ГОЛ": "g", "ТБ": "y", "ТМ": "b", "УГЛОВЫЕ": "r", "КЭФ": "c"}
+EMOJI = {"VALUE": "💰", "УДАЛЕНИЕ": "🟥", "ГОЛ": "⚽", "ТБ": "📈", "ТМ": "📉", "УГЛОВЫЕ": "🚩", "КЭФ": "💥"}
 
 
 def match_minute(m, now=None, start=None):
@@ -225,6 +240,7 @@ class Line:
                 "tline": tline, "tover": tover, "tunder": tunder,
                 "blocked": str(b.get("state", "")).lower() == "blocked",
                 "rc": str(m.get("rc") or ""),
+                "start": e.get("startTime"),
             })
         return out
 
@@ -240,6 +256,11 @@ def db_open():
     CREATE INDEX IF NOT EXISTS ticks_id ON ticks(id, ts);
     CREATE TABLE IF NOT EXISTS signals(ts REAL, id INT, kind TEXT, side TEXT, minute INT,
         s1 INT, s2 INT, text TEXT);
+    CREATE TABLE IF NOT EXISTS hlstats(ts REAL, id INT, minute INT, s1 INT, s2 INT, xg1 REAL, xg2 REAL,
+        sot1 INT, sot2 INT, sh1 INT, sh2 INT, c1 INT, c2 INT, bc1 INT, bc2 INT);
+    CREATE TABLE IF NOT EXISTS bets(ts REAL, id INT, match TEXT, market TEXT, sel TEXT, line TEXT,
+        odd REAL, p REAL, ev REAL, stake REAL, minute INT, s1 INT, s2 INT,
+        close_odd REAL, fs1 INT, fs2 INT, result TEXT, pnl REAL, UNIQUE(id, market, sel, line));
     """)
     return db
 
@@ -290,10 +311,234 @@ class Telegram:
                 print(f"{C['y']}Telegram: ошибка отправки ({e}){C['x']}")
 
 
+# ---------------------- Highlightly ----------------------
+TRANSLIT = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+                    ["a", "b", "v", "g", "d", "e", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r",
+                     "s", "t", "u", "f", "h", "ts", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya"]))
+NAME_NOISE = {"fc", "cf", "sc", "ac", "fk", "cd", "ca", "club", "de", "the", "afc", "ud", "sd", "rc",
+              "фк", "ск", "клуб"}
+
+
+def norm_name(n):
+    n = str(n).lower()
+    women = "(ж)" in n or "women" in n or "fem" in n
+    reserve = "(р)" in n or " ii" in n or "reserve" in n or " b " in (n + " ")
+    n = re.sub(r"\(.*?\)", " ", n)
+    n = "".join(TRANSLIT.get(ch, ch) for ch in n)
+    n = n.replace("j", "h").replace("x", "h").replace("w", "v").replace("ll", "l").replace("ia", "ya")
+    words = [w for w in re.split(r"[^a-z0-9]+", n) if w and w not in NAME_NOISE]
+    return " ".join(words), women, reserve
+
+
+def name_sim(a, b):
+    (na, wa, ra), (nb, wb, rb) = norm_name(a), norm_name(b)
+    if wa != wb:
+        return 0.0
+    best = difflib.SequenceMatcher(None, na, nb).ratio()
+    for x in na.split():           # совпадение по самому длинному слову («universitario»)
+        for y in nb.split():
+            if len(x) >= 4 and len(y) >= 4:
+                best = max(best, difflib.SequenceMatcher(None, x, y).ratio() * 0.95)
+    return best - (0.15 if ra != rb else 0)
+
+
+def iso_ts(s):
+    try:
+        return datetime.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+HL_STAT_NAMES = {"expected goals": "xg", "shots on target": "sot", "total shots": "shots", "shots": "shots",
+                 "shots total": "shots", "corners": "corners", "corner kicks": "corners",
+                 "big chances created": "bigch", "big chances": "bigch"}
+
+
+class Highlightly:
+    def __init__(self, cfg):
+        self.cfg, self.key = cfg, cfg.get("hl_key")
+        self.days, self.map, self.last_stats, self.stats = {}, {}, {}, {}
+
+    # --- лимит ---
+    def left(self):
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        u = self.cfg.setdefault("hl_used", {"date": today, "n": 0})
+        if u.get("date") != today:
+            u.update(date=today, n=0)
+        return HL_DAILY - u["n"] if self.key else 0
+
+    def call(self, path):
+        if self.left() <= 0:
+            return None
+        self.cfg["hl_used"]["n"] += 1
+        save_cfg(self.cfg)
+        code, hdr, body = hl_get(path, self.key)
+        if code != 200:
+            print(f"{C['y']}Highlightly {path}: {code} {body[:120]}{C['x']}")
+            return None
+        try:
+            return json.loads(body)
+        except ValueError:
+            return None
+
+    # --- список матчей дня (кэшируется в файл, чтобы не тратить лимит при перезапуске) ---
+    def day(self, date):
+        if date in self.days:
+            return self.days[date]
+        path = os.path.join(DIR, f"hl_day_{date}.json")
+        try:
+            if time.time() - os.path.getmtime(path) < 6 * 3600:
+                with open(path, encoding="utf-8") as f:
+                    self.days[date] = json.load(f)
+                    return self.days[date]
+        except OSError:
+            pass
+        items, offset = [], 0
+        for _ in range(15):
+            d = self.call(f"/matches?date={date}&limit=100&offset={offset}")
+            if d is None:
+                break
+            page = d.get("data", []) if isinstance(d, dict) else d
+            items += [{"id": it.get("id"), "ts": iso_ts(it.get("date")),
+                       "h": (it.get("homeTeam") or {}).get("name", ""), "a": (it.get("awayTeam") or {}).get("name", ""),
+                       "hid": (it.get("homeTeam") or {}).get("id")} for it in page]
+            total = ((d.get("pagination") or {}).get("totalCount") if isinstance(d, dict) else None) or 0
+            offset += 100
+            if len(page) < 100 or (total and offset >= total):
+                break
+        if items:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(items, f)
+        self.days[date] = items
+        return items
+
+    def find(self, m):
+        if m["id"] in self.map:
+            return self.map[m["id"]]
+        if not m.get("start") or not self.key:
+            return None
+        date = datetime.fromtimestamp(m["start"], timezone.utc).strftime("%Y-%m-%d")
+        best, second = (0.0, None), 0.0
+        for it in self.day(date):
+            if not it["ts"] or abs(it["ts"] - m["start"]) > 900:
+                continue
+            sc = (name_sim(m["t1"], it["h"]) + name_sim(m["t2"], it["a"])) / 2
+            if sc > best[0]:
+                best, second = (sc, it), best[0]
+            elif sc > second:
+                second = sc
+        hit = best[1] if best[0] >= 0.5 and best[0] - second >= 0.08 else None
+        self.map[m["id"]] = hit
+        return hit
+
+    def get_stats(self, m, force=False):
+        """Статистика матча {'xg': (h, a), 'sot':..., ...} или None. Учитывает лимит и паузу."""
+        if not force and time.time() - self.last_stats.get(m["id"], 0) < HL_STATS_GAP:
+            return self.stats.get(m["id"])
+        it = self.find(m)
+        if not it:
+            return None
+        self.last_stats[m["id"]] = time.time()
+        d = self.call(f"/statistics/{it['id']}")
+        blocks = d.get("data", d) if isinstance(d, dict) else (d or [])
+        if not isinstance(blocks, list) or len(blocks) < 2:
+            return self.stats.get(m["id"])
+        out = {}
+        for i, b in enumerate(blocks[:2]):
+            team = b.get("team") or {}
+            side = 0 if (team.get("id") == it.get("hid") if team.get("id") and it.get("hid") else i == 0) else 1
+            for s in b.get("statistics") or []:
+                k = HL_STAT_NAMES.get(str(s.get("displayName", "")).strip().lower())
+                if k:
+                    try:
+                        v = float(s.get("value") or 0)
+                    except (TypeError, ValueError):
+                        v = 0.0
+                    out.setdefault(k, [0.0, 0.0])[side] = v
+        if out:
+            self.stats[m["id"]] = {k: tuple(v) for k, v in out.items()}
+        return self.stats.get(m["id"])
+
+
+def stats_line(st):
+    if not st:
+        return ""
+    g = lambda k: st.get(k, (0, 0))
+    return (f"xG {g('xg')[0]:.2f}-{g('xg')[1]:.2f} · в створ {g('sot')[0]:.0f}-{g('sot')[1]:.0f}"
+            + (f" · удары {g('shots')[0]:.0f}-{g('shots')[1]:.0f}" if "shots" in st else "")
+            + f" · моменты {g('bigch')[0]:.0f}-{g('bigch')[1]:.0f}")
+
+
+# ---------------------- value-модель ----------------------
+def pois(k, lam):
+    return math.exp(-lam) * lam ** k / math.factorial(k)
+
+
+def p_at_least(n, lam):
+    return 1.0 if n <= 0 else max(0.0, 1 - sum(pois(k, lam) for k in range(n)))
+
+
+def model(m, st):
+    minute = m["minute"] or 0
+    if "xg" in st and sum(st["xg"]) > 0:
+        xh, xa = st["xg"]
+    elif "sot" in st:
+        xh, xa = st["sot"][0] * 0.3, st["sot"][1] * 0.3
+    else:
+        return None
+    if m["rc"]:
+        return None            # после удалений модель по xG врёт
+    rate = (PRIOR_GOALS / 90 * PRIOR_W + xh + xa) / (PRIOR_W + minute)
+    if minute >= 60:
+        rate *= 1.1
+    lam = rate * max(1, 94 - minute)
+    share = (0.53 + xh) / (1.0 + xh + xa)
+    return lam * share, lam * (1 - share)
+
+
+def value_bets(m, st):
+    lams = model(m, st)
+    if not lams:
+        return []
+    lh, la = lams
+    out = []
+    if m["p1"] and m["x"] and m["p2"]:
+        ph = pd = pa = 0.0
+        for i in range(11):
+            for j in range(11):
+                p = pois(i, lh) * pois(j, la)
+                a, b = m["s1"] + i, m["s2"] + j
+                ph, pd, pa = ph + p * (a > b), pd + p * (a == b), pa + p * (a < b)
+        inv = [1 / m["p1"], 1 / m["x"], 1 / m["p2"]]
+        mk = [i / sum(inv) for i in inv]
+        out += [("1X2", "П1", "", m["p1"], ph, mk[0]), ("1X2", "X", "", m["x"], pd, mk[1]),
+                ("1X2", "П2", "", m["p2"], pa, mk[2])]
+    if m["tline"] and m["tover"] and m["tunder"]:
+        try:
+            L = float(m["tline"])
+        except ValueError:
+            L = None
+        if L is not None and L % 1 == 0.5:
+            need = int(L - (m["s1"] + m["s2"]) + 0.5)
+            if need > 0:
+                po = p_at_least(need, lh + la)
+                inv = [1 / m["tover"], 1 / m["tunder"]]
+                out += [("Тотал", "ТБ", m["tline"], m["tover"], po, inv[0] / sum(inv)),
+                        ("Тотал", "ТМ", m["tline"], m["tunder"], 1 - po, inv[1] / sum(inv))]
+    res = []
+    for market, sel, line, odd, pmod, pmkt in out:
+        p = BLEND * pmod + (1 - BLEND) * pmkt
+        res.append((market, sel, line, odd, pmod, pmkt, p, (p * odd - 1) * 100))
+    return res
+
+
 # ---------------------- сигналы ----------------------
 class Scanner:
-    def __init__(self, db, tg):
-        self.db, self.tg = db, tg
+    def __init__(self, db, tg, hl=None):
+        self.db, self.tg, self.hl = db, tg, hl
+        self.frozen = set()      # матчи, где после ставки был гол/удаление (CLV больше не двигаем)
+        self.last_scan = time.time()
+        self.open_bets = {}      # id -> [(market, sel, line)]
         self.hist = {}      # id -> deque[(ts, snapshot)]
         self.last = {}      # id -> последний снимок
         self.cool = {}
@@ -312,7 +557,14 @@ class Scanner:
               f"      {C['x']}{m['league']}\n      {col}{text}{C['x']}")
         odds = (f"\nП1 {m['p1'] or '-'} · X {m['x'] or '-'} · П2 {m['p2'] or '-'}"
                 + (f" · ТБ{m['tline']} {m['tover']} / ТМ {m['tunder']}" if m["tline"] else ""))
-        self.tg.send(f"{EMOJI.get(kind, '')} {kind} · {m['minute']}'\n{head}{corners}\n{m['league']}\n{text}{odds}")
+        st = ""
+        if self.hl and kind in ("КЭФ", "УГЛОВЫЕ", "ТБ", "ТМ", "VALUE"):
+            stats = self.hl.get_stats(m)
+            st = stats_line(stats)
+            if st:
+                print(f"      {st}")
+                st = "\n" + st
+        self.tg.send(f"{EMOJI.get(kind, '')} {kind} · {m['minute']}'\n{head}{corners}\n{m['league']}\n{text}{st}{odds}")
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (time.time(), m["id"], kind, side, m["minute"], m["s1"], m["s2"], text))
 
@@ -347,6 +599,7 @@ class Scanner:
             # --- УДАЛЕНИЕ: кэфы после красной — с чистого листа ---
             if prev and m["rc"] != prev.get("rc", "") and m["rc"]:
                 self.signal(m, "УДАЛЕНИЕ", f"Красные карточки: {m['rc']}", side=m["rc"])
+                self.frozen.add(mid)
                 h.clear()
 
             # --- ГОЛ ---
@@ -355,6 +608,7 @@ class Scanner:
                     who = m["t1"] if m["s1"] > prev["s1"] else m["t2"]
                     self.signal(m, "ГОЛ", f"Забил: {who}", side=f"{m['s1']}-{m['s2']}")
                 self.goal_ts[mid] = now
+                self.frozen.add(mid)
                 h.clear()   # после гола кэфы «переписываются» — начинаем окно заново
             if not h or now - h[-1][0] >= 10 or tick != h[-1][1]["tick"]:
                 h.append((now, m))
@@ -404,21 +658,87 @@ class Scanner:
                     and (m["c1"] or 0) + (m["c2"] or 0) <= TM_MAX_CORNERS:
                 self.signal(m, "ТМ", f"Пустая игра: голов {goals}, угловых {(m['c1'] or 0) + (m['c2'] or 0)}")
 
-        # чистка ушедших матчей
+        # CLV: последний кэф по открытым ставкам (до гола/удаления)
+        for m in matches:
+            if m["id"] in self.open_bets and m["id"] not in self.frozen:
+                cur = {("1X2", "П1", ""): m["p1"], ("1X2", "X", ""): m["x"], ("1X2", "П2", ""): m["p2"],
+                       ("Тотал", "ТБ", m["tline"]): m["tover"], ("Тотал", "ТМ", m["tline"]): m["tunder"]}
+                for key in self.open_bets[m["id"]]:
+                    if cur.get(key):
+                        self.db.execute("UPDATE bets SET close_odd=? WHERE id=? AND market=? AND sel=? AND line=? "
+                                        "AND result IS NULL", (cur[key], m["id"], *key))
+        # VALUE: статистика уже есть (после сигнала) или плановый просмотр интересного матча
+        if self.hl:
+            for m in matches:
+                if m["id"] in self.hl.stats and now - self.hl.last_stats.get(m["id"], 0) < 5:
+                    self.check_value(m, self.hl.stats[m["id"]])
+            if now - self.last_scan > HL_SCAN_EVERY and self.hl.left() > 20:
+                self.last_scan = now
+                cands = [m for m in matches if m["minute"] and 25 <= m["minute"] <= 80 and not m["rc"]
+                         and abs(m["s1"] - m["s2"]) <= 1 and m["p1"]
+                         and now - self.hl.last_stats.get(m["id"], 0) > HL_STATS_GAP]
+                cands.sort(key=lambda x: (-(x["minute"] >= 45), x["s1"] + x["s2"]))
+                for m in cands[:3]:
+                    st = self.hl.get_stats(m)
+                    if st:
+                        self.check_value(m, st)
+                        break
+        # чистка ушедших матчей + расчёт ставок
         live_ids = {m["id"] for m in matches}
         for mid in [k for k in self.last if k not in live_ids]:
             gone = self.last[mid].setdefault("_gone", now)
             if now - gone > 600:
+                self.settle(self.last[mid])
                 self.last.pop(mid, None)
                 self.hist.pop(mid, None)
+                self.frozen.discard(mid)
         self.db.commit()
+
+    def check_value(self, m, st):
+        minute = m["minute"] or 0
+        if not (VALUE_MIN <= minute <= VALUE_MAX) or m["blocked"]:
+            return
+        for market, sel, line, odd, pmod, pmkt, p, ev in value_bets(m, st):
+            if ev < EV_MIN or not (VALUE_ODDS[0] <= odd <= VALUE_ODDS[1]):
+                continue
+            kelly = (p * odd - 1) / (odd - 1) * KELLY_FRAC
+            stake = round(BANK * min(MAX_STAKE, max(0.0, kelly)))
+            cur = self.db.execute("INSERT OR IGNORE INTO bets VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                  (time.time(), m["id"], f"{m['t1']} - {m['t2']}", market, sel, line or "",
+                                   odd, round(p, 4), round(ev, 1), stake, minute, m["s1"], m["s2"],
+                                   odd, None, None, None, None))
+            if cur.rowcount:
+                self.open_bets.setdefault(m["id"], []).append((market, sel, line or ""))
+                self.signal(m, "VALUE", f"{sel}{(' ' + line) if line else ''} @ {odd} · наша вероятность "
+                            f"{p * 100:.0f}% (модель {pmod * 100:.0f}%, рынок {pmkt * 100:.0f}%)\n"
+                            f"EV +{ev:.0f}% · ставка {stake} ({stake / BANK * 100:.1f}% банка)\n"
+                            f"Брать, только если кэф не ниже {round((1 + EV_MIN / 100) / p, 2)}", f"{sel}{line}")
+
+    def settle(self, m):
+        rows = self.db.execute("SELECT rowid, market, sel, line, odd, stake FROM bets WHERE id=? AND result IS NULL",
+                               (m["id"],)).fetchall()
+        for rowid, market, sel, line, odd, stake in rows:
+            f1, f2 = m["s1"], m["s2"]
+            if market == "1X2":
+                win = (sel == "П1" and f1 > f2) or (sel == "X" and f1 == f2) or (sel == "П2" and f1 < f2)
+            else:
+                win = (f1 + f2 > float(line)) == (sel == "ТБ")
+            pnl = stake * (odd - 1) if win else -stake
+            self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
+                            (f1, f2, "WIN" if win else "LOSE", round(pnl, 2), rowid))
+            self.tg.send(f"{'✅' if win else '❌'} {m['t1']} {f1}:{f2} {m['t2']}\n"
+                         f"{sel}{(' ' + line) if line else ''} @ {odd}: {pnl:+.0f}")
+        self.open_bets.pop(m["id"], None)
 
 
 # ---------------------- режимы ----------------------
 def run():
     cfg, db = load_cfg(), db_open()
     tg = Telegram(cfg)
-    feed, line, sc = Feed(), Line(), Scanner(db, tg)
+    hl = Highlightly(cfg) if cfg.get("hl_key") else None
+    feed, line, sc = Feed(), Line(), Scanner(db, tg, hl)
+    if hl:
+        print(f"Highlightly подключён, осталось запросов сегодня: {hl.left()}")
     print(f"{C['B']}Сканер Фонбета запущен. Обновление каждые {INTERVAL} с. Ctrl+C — выход.{C['x']}")
     tg.send("✅ Сканер запущен")
     last_status, fails = 0, 0
@@ -483,12 +803,38 @@ def test():
             print(f"{C['g']}   Тестовое сообщение отправлено.{C['x']}")
 
 
+def report_bets(db):
+    rows = db.execute("SELECT market, sel, odd, close_odd, stake, result, pnl, ev FROM bets "
+                      "WHERE result IS NOT NULL").fetchall()
+    openn = db.execute("SELECT COUNT(*) FROM bets WHERE result IS NULL").fetchone()[0]
+    print(f"\nVALUE-ставки (на бумаге): рассчитано {len(rows)}, в игре {openn}")
+    if not rows:
+        return
+    groups = {}
+    for market, sel, odd, close, stake, result, pnl, ev in rows:
+        for key in ("ВСЕ", f"{market} {sel}"):
+            g = groups.setdefault(key, [0, 0, 0.0, 0.0, [], []])
+            g[0] += 1
+            g[1] += result == "WIN"
+            g[2] += stake
+            g[3] += pnl
+            g[4].append(odd / close - 1 if close else 0)
+            g[5].append(ev)
+    print(f"{'Рынок':<12}{'ставок':>7}{'заход':>7}{'ROI':>8}{'CLV':>7}{'ожид.EV':>9}")
+    for k in sorted(groups, key=lambda x: (x != "ВСЕ", x)):
+        n, w, st, pnl, clv, ev = groups[k]
+        print(f"{k:<12}{n:>7}{w / n * 100:>6.0f}%{(pnl / st * 100 if st else 0):>+7.1f}%"
+              f"{sum(clv) / n * 100:>+6.1f}%{sum(ev) / n:>+8.1f}%")
+    print("CLV > 0 стабильно — главный признак, что модель обыгрывает рынок.")
+    print("О ROI можно судить от ~300 ставок; на 30–50 ставках это в основном везение.")
+
+
 def report():
     db = db_open()
     now = time.time()
     rows = db.execute("""SELECT s.kind, s.side, s.s1, s.s2, m.s1, m.s2 FROM signals s
                          JOIN matches m ON m.id = s.id
-                         WHERE m.last_ts < ? AND s.kind != 'ГОЛ'""", (now - 900,)).fetchall()
+                         WHERE m.last_ts < ? AND s.kind IN ('ТБ', 'ТМ', 'УГЛОВЫЕ', 'КЭФ')""", (now - 900,)).fetchall()
     res = {}
     for kind, side, a1, a2, f1, f2 in rows:
         more = f1 + f2 > a1 + a2
@@ -502,6 +848,7 @@ def report():
         res[kind] = (w + ok, n + 1)
     if not res:
         print("Пока нет завершённых матчей с сигналами.")
+        report_bets(db)
         return
     print("Сигнал       зашло / всего")
     for k, (w, n) in sorted(res.items()):
@@ -510,6 +857,7 @@ def report():
     print("Итоговый счёт берётся по последнему увиденному — держите сканер до конца матчей.")
     n = db.execute("SELECT COUNT(*) FROM ticks").fetchone()[0]
     print(f"В базе записей: {n}")
+    report_bets(db)
 
 
 def setup():
@@ -525,6 +873,12 @@ def setup():
     k = input(f"Ключ Highlightly{' (уже задан)' if cfg.get('hl_key') else ''}: ").strip()
     if k:
         cfg["hl_key"] = k
+    b = input(f"Ваш банк в рублях [{cfg.get('bank', BANK)}]: ").strip().replace(" ", "")
+    if b:
+        try:
+            cfg["bank"] = float(b)
+        except ValueError:
+            print(f"{C['y']}Не число — банк не изменён.{C['x']}")
     save_cfg(cfg)
     print(f"{C['g']}Сохранено (только на этом телефоне, в fonbet_cfg.json).{C['x']}")
 
@@ -633,8 +987,10 @@ def hl_probe2():
 
 
 def apply_cfg():
-    global TG_TOKEN
-    TG_TOKEN = load_cfg().get("token") or TG_TOKEN
+    global TG_TOKEN, BANK
+    cfg = load_cfg()
+    TG_TOKEN = cfg.get("token") or TG_TOKEN
+    BANK = cfg.get("bank") or BANK
 
 
 if __name__ == "__main__":
