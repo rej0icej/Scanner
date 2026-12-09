@@ -95,7 +95,9 @@ BOT_ROUTES = SPORT_ROUTES + ("hot",)              # у каждого может
 ROUTE_CMDS = {"/football": "fb", "/tt": "tt", "/hockey": "hockey", "/tennis": "tennis", "/hot": "hot"}
 # В Telegram по настольному теннису — только весомое: прогноз ПЕРЕД сетом (кто возьмёт следующий сет, матч,
 # тотал очков), прогноз до начала, высокий шанс камбэка, VALUE и отчёт обучения. Ход текущего сета — только табло.
-TT_TG_KINDS = {"ПРОГНОЗ", "ВОЗМОЖЕН ПЕРЕЛОМ", "VALUE", "ОБУЧЕНИЕ"}
+TT_AHEAD_ONLY = True     # настольный теннис: только live и только НАПЕРЁД — следующие сеты и тотал очков (идущий сет не трогаем)
+TT_TG_KINDS = ({"ПРОГНОЗ", "VALUE", "ОБУЧЕНИЕ"} if TT_AHEAD_ONLY
+               else {"ПРОГНОЗ", "ВОЗМОЖЕН ПЕРЕЛОМ", "VALUE", "ОБУЧЕНИЕ"})
 TT_CB_SEND_MIN = 0.35     # ВОЗМОЖЕН ПЕРЕЛОМ — только если шанс отстающего отыграть сет ≥ 35%
 LEARN_MIN = 150           # самообучение включается, когда в базе столько проверенных прогнозов
 LEARN_EVERY = 1800        # переобучение раз в 30 мин
@@ -1512,6 +1514,31 @@ def tt_prob_line(t):
             + "".join("\n• " + w for w in (pr.get("cbwhy") or [])))
 
 
+def tt_ahead_line(t):
+    """Только наперёд: следующие сеты, матч, вероятный счёт, тотал очков — без идущего сета."""
+    pr = t.get("pr")
+    if not pr:
+        return ""
+    lines = []
+    for k, (pl, w, _) in sorted((pr.get("future") or {}).items()):
+        will = "" if pl > 0.995 else f" (будет с вер. {pct(pl)})"
+        fav = t["t1"] if w >= 0.5 else t["t2"]
+        lines.append(f"{k}-й сет{will}: {t['t1']} {pct(w)} · {t['t2']} {pct(1 - w)} → {fav}")
+    lines.append(f"Матч: {t['t1']} {pct(pr['match'])} · {t['t2']} {pct(1 - pr['match'])}"
+                 + ("" if pr["known"] else " (без кэфов до матча — грубее)"))
+    sc = pr.get("scores") or {}
+    top = " · ".join(f"{k} {pct(v)}" for k, v in sorted(sc.items(), key=lambda kv: -kv[1])[:3])
+    if top:
+        lines.append(f"Вероятный счёт: {top}")
+    if pr.get("total"):
+        T = pr["total"]
+        tot = f"Тотал очков матча: ждём ~{T['mean']:.0f}; ТБ {T['line']} — {pct(T['over'])}, ТМ — {pct(1 - T['over'])}"
+        if T["mkt"] is not None:
+            tot += f" (Фонбет ТБ {t['tover']} / ТМ {t['tunder']})"
+        lines.append(tot)
+    return "\n".join(lines)
+
+
 def tt_fc_line(t):
     fc = t.get("fc")
     if not fc:
@@ -1735,7 +1762,7 @@ class TTScanner:
                                                        if t.get("start") else "скоро")
         risky = " ⚠️ лига с риском договорных" if t["risky"] else ""
         emit(f"{C['m']}{C['B']}[🏓 {kind}]{C['x']} {head}\n      {C['m']}{text}{C['x']}")
-        pl = tt_prob_line(t) if t.get("started") else ""
+        pl = (tt_ahead_line(t) if TT_AHEAD_ONLY else tt_prob_line(t)) if t.get("started") else ""
         mute = False
         if kind == "VALUE":
             g = "ТТ Матч" if key[1] in ("ТТ Матч", "pre-value") else "ТТ Тотал" if key[1] == "total" else "ТТ Сет"
@@ -1794,7 +1821,7 @@ class TTScanner:
             if prev and prev.get("fc"):
                 t["fc"] = prev["fc"]
             t["pr"] = self.probs(t)
-            if prev and prev.get("cur_no") != t["cur_no"] and sum(t["cur"]) <= 3:
+            if prev and sum(t["cur"]) <= 3 and (prev.get("cur_no") != t["cur_no"] or not prev.get("started")):
                 self.set_forecast(t)
             self.signals(t, prev)
             self.swing(t)
@@ -2052,6 +2079,16 @@ class TTScanner:
         self.learn.log(t, t["cur_no"], "match", pr["match_raw"], mkm, pr["match"])
         if pr.get("total"):
             self.learn.log(t, t["cur_no"], "total", pr["total"]["mean"], None, None)
+        if TT_AHEAD_ONLY:
+            fut = sorted((pr.get("future") or {}).items())
+            if not fut and not pr.get("total"):
+                return
+            nxt = fut[0][1][1] if fut else 0.5
+            hot = abs(nxt - 0.5) >= 0.15 or abs(pr.get("adj") or 0) >= TT_HIST_SIGNAL
+            text = (f"Идёт {t['cur_no']}-й сет — прогноз наперёд:\n" + tt_ahead_line(t)
+                    + "".join("\n• " + w for w in (pr.get("why") or [])))
+            self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""))
+            return
         hot = max(pr["set"], 1 - pr["set"]) >= 0.65 or (mk is not None and abs(pr["set"] - mk) >= 0.08) \
             or abs(pr.get("adj") or 0) >= TT_HIST_SIGNAL
         fav = t["t1"] if pr["set"] >= 0.5 else t["t2"]
@@ -2140,7 +2177,7 @@ class TTScanner:
         if not mdl:
             return
         cands = []
-        if t["p1"] and t["p2"]:
+        if t["p1"] and t["p2"] and not TT_AHEAD_ONLY:
             cands.append(("ТТ Матч", "", t["p1"], t["p2"], mdl["match"]))
         # идущий сет — без ставок (только прогноз перед сетом и ВОЗМОЖЕН ПЕРЕЛОМ)
         nxt = t["cur_no"] + 1
