@@ -2724,9 +2724,11 @@ class TTScanner:
             text = (f"Идёт {t['cur_no']}-й сет — прогноз наперёд:\n" + tt_ahead_line(t)
                     + "".join("\n• " + w for w in (pr.get("why") or [])))
             cands = []
+            plmap = {}
             for k, (pl, w, _) in fut:
-                if k != t["cur_no"] + 1:
-                    continue        # решение — только по ближайшему следующему сету: на дальние кэфа ещё нет, и сет может не случиться
+                if k <= t["cur_no"]:
+                    continue
+                plmap[k] = pl       # все сеты вперёд: у каждого свой выбор (на дальние кэфа ещё нет — «брать от»)
                 so = t["sets_odds"].get(k)
                 w0, w = w, self.learn.calib("set", w)
                 f1 = w >= 0.5
@@ -2763,7 +2765,8 @@ class TTScanner:
                     if d["key"][0] == "set":
                         k, sd = d["key"][1], d["key"][2]
                         nm = t["t1"] if sd == 1 else t["t2"]
-                        rows.append(f"{'🐶 андердог · ' if isdog else ''}{k}-й сет: {nm} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
+                        rows.append(f"{'🐶 андердог · ' if isdog else ''}{k}-й сет: {nm} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}"
+                                    + (f" · если сет будет ({pct(plmap[k])})" if k > t["cur_no"] + 1 and k in plmap else ""))
                         if False:
                             so = t["sets_odds"].get(k)
                             fo = f" @ {so[1] if sd == 1 else so[0]}" if so else ""
@@ -2804,6 +2807,28 @@ class TTScanner:
                     mark = "👉" if tuple(key) in pick_keys else "▫️"
                     vl.append(f"{mark} {lab}" + (f" @ {o}" if o else "") + f" — у нас {pct(pp)}"
                               + (f", Фонбет {pct(1 / o)}" if o else ""))
+                setd = sorted([d for d in decs if d["key"][0] == "set"], key=lambda d: d["key"][1])
+                if setd:
+                    rows.insert(0, "👉 По сетам: " + " · ".join(
+                        f"{d['key'][1]}-й — {(t['t1'] if d['key'][2] == 1 else t['t2']).split()[0]} {pct(d['p'])} {DEC_ICON[d['lvl']][:1]}"
+                        for d in setd))
+                    # вероятный ход матча: текущие сеты + выбор по каждому следующему, пока кто-то не наберёт нужное
+                    path, a1, a2, need = [("П1" if x > y else "П2") for x, y in t["done"]], t["s1"], t["s2"], t.get("need", 3)
+                    fut_path = []
+                    for d in setd:
+                        if a1 >= need or a2 >= need:
+                            break
+                        w1 = d["key"][2] == 1
+                        a1, a2 = a1 + w1, a2 + (not w1)
+                        fut_path.append("П1" if w1 else "П2")
+                    if fut_path:
+                        rows.insert(1, f"🪜 Вероятный ход: {' '.join(path)}{' · ' if path else ''}[{' '.join(fut_path)}] → {a1}:{a2}")
+                near = [d for d in decs if d["key"][0] != "set" or d["key"][1] == t["cur_no"] + 1]
+                best = act0[0] if act0 else (max(near or decs, key=lambda d: d["p"]) if decs else None)
+                if best and not act0:
+                    rows.insert(0, "👉 СТАВКА (⚫ риск): " + best["label"].replace("тотал очков ", "Тотал ")
+                                + (f" @ {best['odd']}" if best.get("odd") else odd_hint(best["p"], best["key"]))
+                                + f" ({pct(best['p'])}) — лучший вариант, но с повышенным риском")
                 if act0:
                     b = act0[0]
                     rows.insert(0, "👉 СТАВКА: " + b["label"].replace("🐶 ", "").replace("тотал очков ", "Тотал ")
@@ -2832,12 +2857,13 @@ class TTScanner:
                 tr = self.track.setdefault(t["id"], {"sets": {}, "n": 0, "ok": 0})
                 if not is_quiet(dec):
                     tr["act"] = True
-                if dec:
-                    tr.setdefault("dec", []).append(dec)
                 if short:
-                    tr.setdefault("dec", []).extend(extra)
+                    nk = {tuple(x["key"]) for x in decs}           # итоги — по всем ставкам этого прогноза
+                    tr["dec"] = [x for x in tr.get("dec", []) if tuple(x.get("key", ())) not in nk] + list(decs)
+                elif dec:
+                    tr.setdefault("dec", []).append(dec)
                 for k, (pl, w, _) in fut:
-                    if TT_NEXT_ONLY and k != t["cur_no"] + 1:
+                    if k <= t["cur_no"]:
                         continue
                     tr["sets"][k] = w                      # последний прогноз на этот сет
                 if pr.get("total"):
@@ -3121,7 +3147,7 @@ class TTScanner:
             lines.append(f"{'✅' if winner == fav else '❌'} Матч: прогноз {fav} {pct(pf)} — выиграл {winner}")
         facts = {"final": True, "set": {j: (1 if x > y else 2) for j, (x, y) in enumerate(t["done"], start=1)},
                  "match": 1 if t["s1"] > t["s2"] else 2, "tot": pts if len(t["done"]) == t["s1"] + t["s2"] else None}
-        dl = act_dl(dec_report(self.db, tr, facts))
+        dl = [x for x in act_dl(dec_report(self.db, tr, facts)) if "не сыграло" not in x]
         if QUIET_SKIP and not dl:
             return              # на тотал/матч ставки не было (итоги сетов уже пришли) — молча
         lines = lines[:2] + [x for x in lines[2:] if x.startswith(("Сеты: угадано", "✅ Тотал", "❌ Тотал"))]
