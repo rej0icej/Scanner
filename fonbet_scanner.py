@@ -1393,7 +1393,7 @@ class SetHistory:
                 why.append(f"{name} {what} берёт следующий в {pct(rate)} (всего сетов берёт {pct(usual)}, "
                            f"случаев {r[1]})")
         h = self.h2h.get(tuple(sorted((t["t1"], t["t2"]))))
-        if h and h[1]:
+        if h and h[1] >= 5:      # 1–4 встречи — шум, не показываем
             first = tuple(sorted((t["t1"], t["t2"])))[0]
             why.append(f"личные встречи в базе: {first} выиграл {h[0]} из {h[1]}")
         return max(-TT_HIST_MAX_ADJ, min(TT_HIST_MAX_ADJ, adj)), why
