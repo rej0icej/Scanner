@@ -2140,7 +2140,7 @@ def tt_view(tt, limit=12, query=None):
 
 
 def render_board(sc, tt, feed):
-    lines = [f"{C['B']}{datetime.now():%H:%M:%S}  {getattr(feed, "rps", 0):.1f} обн/с  {feed.data_kb / 1024:.0f} МБ{C['x']}  "
+    lines = [f"{C['B']}{datetime.now():%H:%M:%S}  {getattr(feed, 'rps', 0):.1f} обн/с  {feed.data_kb / 1024:.0f} МБ{C['x']}  "
              + (TG_REF[0].status() if TG_REF else "")]
     fb, nfb = fb_view(sc, 6)
     lines.append(f"{C['g']}{C['B']}⚽ Футбол: {nfb} live — вероятности{C['x']}")
@@ -2209,7 +2209,7 @@ def run():
     tt = TTScanner(db, tg) if TT_ON else None
     if hl:
         print(f"Highlightly подключён, осталось запросов сегодня: {hl.left()}")
-    print(f"{C['B']}Сканер Фонбета запущен. Обновление {"без перерыва" if INTERVAL == 0 else f"каждые {INTERVAL} с"}. Ctrl+C — выход.{C['x']}")
+    print(f"{C['B']}Сканер Фонбета запущен. Обновление {'без перерыва' if INTERVAL == 0 else f'каждые {INTERVAL} с'}. Ctrl+C — выход.{C['x']}")
     tg.send("✅ Сканер запущен. Напишите мне «тт», «футбол» или имя игрока/команды — пришлю шансы.")
     tg.listen(lambda text: bot_answer(text, sc, tt))
     last_status, last_board, fails = 0, 0, 0
