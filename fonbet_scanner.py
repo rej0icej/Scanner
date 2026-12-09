@@ -2127,7 +2127,7 @@ def sets_report():
     db = db_open()
     h = SetHistory(db)
     print(f"Матчей настольного тенниса в базе: {h.n}")
-    if not h.n:
+    if not h.n and not h.cb_glob:
         print("Пока пусто: база копится, пока работает сканер (каждый законченный матч).")
         return
     for risky, title in ((True, "Лиги с риском договорных (Лига Про и т.п.)"), (False, "Остальные лиги")):
