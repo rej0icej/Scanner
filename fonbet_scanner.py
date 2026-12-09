@@ -2325,18 +2325,20 @@ class TTScanner:
                     + "".join("\n• " + w for w in (pr.get("why") or [])))
             cands = []
             for k, (pl, w, _) in fut:
+                so = t["sets_odds"].get(k)
                 cands.append((f"{k}-й сет — {t['t1'] if w >= 0.5 else t['t2']}", max(w, 1 - w), 2,
-                              ("set", k, 1 if w >= 0.5 else 2)))
+                              ("set", k, 1 if w >= 0.5 else 2), (so[0] if w >= 0.5 else so[1]) if so else None))
             if pr.get("total"):
                 T = pr["total"]
                 side = "ТБ" if T["over"] >= 0.5 else "ТМ"
                 try:
                     cands.append((f"тотал очков {side} {float(T['line']):g}", max(T["over"], 1 - T["over"]), 2,
-                                  ("tot", float(T["line"]), side)))
+                                  ("tot", float(T["line"]), side),
+                                  (t.get("tover") if side == "ТБ" else t.get("tunder")) if T["mkt"] is not None else None))
                 except (TypeError, ValueError):
                     pass
             cands.append((f"матч — {t['t1'] if pr['match'] >= 0.5 else t['t2']}", max(pr["match"], 1 - pr["match"]), 2,
-                          ("match", 1 if pr["match"] >= 0.5 else 2)))
+                          ("match", 1 if pr["match"] >= 0.5 else 2), t["p1"] if pr["match"] >= 0.5 else t["p2"]))
             dec = decide(cands, t["risky"])
             if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""), top=dec_head(dec)) \
                     and TT_TG_KINDS is not None and "ПРОГНОЗ" in TT_TG_KINDS and FORECASTS != "off":
@@ -2750,25 +2752,45 @@ DEC_CARE = {2: 0.57, 3: 0.47}     # 🟡 ОСТОРОЖНО: от 57% / 47%; н�
 DEC_ICON = {"БРАТЬ": "🟢 БРАТЬ", "ОСТОРОЖНО": "🟡 ОСТОРОЖНО", "ПРОПУСК": "⚪ ПРОПУСК"}
 
 
+DEC_EV_TAKE = 3.0        # 🟢 БРАТЬ — только если кэф даёт хотя бы +3% к справедливому
+LVL_RANK = {"БРАТЬ": 2, "ОСТОРОЖНО": 1, "ПРОПУСК": 0}
+
+
 def decide(cands, risky=False):
-    """Одно решение на сообщение: из всех вариантов прогноза берём самый уверенный.
-    cands: [(подпись, вероятность, исходов 2/3, ключ для проверки)]."""
-    cands = [c for c in cands if c and c[1] is not None]
-    if not cands:
-        return None
-    label, p, n, key = max(cands, key=lambda c: c[1] - DEC_TAKE[c[2]])
-    lvl = "БРАТЬ" if p >= DEC_TAKE[n] else "ОСТОРОЖНО" if p >= DEC_CARE[n] else "ПРОПУСК"
-    if risky and lvl == "БРАТЬ":
-        lvl = "ОСТОРОЖНО"            # лига с риском договорных — не больше «осторожно»
-    return {"lvl": lvl, "label": label, "p": p, "key": key, "risky": risky}
+    """Одно решение на сообщение. Высокий шанс сам по себе — не повод брать: 67% при кэфе 1.4 — это ноль.
+    cands: [(подпись, вероятность, исходов 2/3, ключ для проверки[, кэф Фонбета на этот выбор])]."""
+    best = None
+    for c in cands:
+        if not c or c[1] is None:
+            continue
+        label, p, n, key = c[:4]
+        odd = c[4] if len(c) > 4 else None
+        ev = (p * odd - 1) * 100 if odd else None
+        why = ""
+        lvl = "БРАТЬ" if p >= DEC_TAKE[n] else "ОСТОРОЖНО" if p >= DEC_CARE[n] else "ПРОПУСК"
+        if ev is None and lvl == "БРАТЬ":
+            lvl, why = "ОСТОРОЖНО", "кэфа на это нет — выгоду не проверить"
+        elif ev is not None and ev < 0 and lvl != "ПРОПУСК":
+            lvl, why = "ПРОПУСК", f"кэф {odd} ниже справедливого {1 / p:.2f} — выгоды нет"
+        elif ev is not None and ev < DEC_EV_TAKE and lvl == "БРАТЬ":
+            lvl, why = "ОСТОРОЖНО", f"кэф {odd} почти справедливый ({1 / p:.2f})"
+        if risky and lvl == "БРАТЬ":
+            lvl, why = "ОСТОРОЖНО", "лига с риском договорных"
+        d = {"lvl": lvl, "label": label, "p": p, "key": key, "risky": risky, "odd": odd, "ev": ev, "why": why}
+        score = (LVL_RANK[lvl], ev if ev is not None else -1, p - DEC_TAKE[n])
+        if best is None or score > best[0]:
+            best = (score, d)
+    return best[1] if best else None
 
 
 def dec_head(d):
     if not d:
         return ""
+    odd = f" @ {d['odd']}" if d.get("odd") else ""
+    ev = f", EV {d['ev']:+.0f}%" if d.get("ev") is not None else ""
     if d["lvl"] == "ПРОПУСК":
-        return f"⚪ ПРОПУСК — явного перевеса нет (лучшее: {d['label']} {pct(d['p'])})"
-    return f"{DEC_ICON[d['lvl']]}: {d['label']} ({pct(d['p'])})" + (" · лига с риском договорных" if d.get("risky") else "")
+        return (f"⚪ ПРОПУСК — {d.get('why') or 'явного перевеса нет'} (лучшее: {d['label']} {pct(d['p'])}{odd})")
+    return f"{DEC_ICON[d['lvl']]}: {d['label']}{odd} ({pct(d['p'])}{ev})" + (f" · {d['why']}" if d.get("why") else "")
 
 
 def dec_resolve(d, f):
@@ -3228,10 +3250,11 @@ class SportScanner:
         cands = [(f"{k}-й сет — {m['t1'] if w >= 0.5 else m['t2']}", max(w, 1 - w), 2, ("set", k, 1 if w >= 0.5 else 2))
                  for k, (pl, w) in fut.items()]
         cands.append((f"матч — {m['t1'] if r['match'] >= 0.5 else m['t2']}", max(r["match"], 1 - r["match"]), 2,
-                      ("match", 1 if r["match"] >= 0.5 else 2)))
+                      ("match", 1 if r["match"] >= 0.5 else 2), m["p1"] if r["match"] >= 0.5 else m["p2"]))
         if tot:
             side = "ТБ" if tot[1] >= 0.5 else "ТМ"
-            cands.append((f"тотал геймов {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side)))
+            cands.append((f"тотал геймов {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
+                          m["tover"] if side == "ТБ" else m["tunder"]))
         dec = decide(cands)
         self.send(m, "ПРОГНОЗ", f"Идёт {stage}-й сет — прогноз наперёд:\n" + "\n".join(lines),
                   (mid, "ahead", stage), hot=False, top=dec_head(dec))
@@ -3334,10 +3357,11 @@ class SportScanner:
             cands.append((f"{k}-й период — {'больше' if o15 >= 0.5 else 'меньше'} 1.5 шайбы", max(o15, 1 - o15), 2,
                           ("p15", k, o15 >= 0.5)))
         i, nm = pick3(om, names)
-        cands.append((f"матч (осн. время) — {nm}", om[i], 3, ("m3", i)))
+        cands.append((f"матч (осн. время) — {nm}", om[i], 3, ("m3", i), (m["p1"], m["x"], m["p2"])[i]))
         if tot:
             side = "ТБ" if tot[1] >= 0.5 else "ТМ"
-            cands.append((f"тотал матча {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side)))
+            cands.append((f"тотал матча {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
+                          m["tover"] if side == "ТБ" else m["tunder"]))
         dec = decide(cands)
         self.send(m, "ПРОГНОЗ", title + "\n" + "\n".join(lines), (mid, "ahead", per), top=dec_head(dec))
         if FORECASTS == "off":
@@ -4040,10 +4064,11 @@ class Scanner:
             cands.append((f"2-й тайм — {nm}", o[i], 3, ("h2", i)))
             cands.append((f"2-й тайм — {'больше' if o15 >= 0.5 else 'меньше'} 1.5 гола", max(o15, 1 - o15), 2, ("h215", o15 >= 0.5)))
         i, nm = pick3(vd or om, names)
-        cands.append((f"исход матча — {nm}", (vd or om)[i], 3, ("m3", i)))
+        cands.append((f"исход матча — {nm}", (vd or om)[i], 3, ("m3", i), (m["p1"], m["x"], m["p2"])[i]))
         if tot:
             side = "ТБ" if tot[1] >= 0.5 else "ТМ"
-            cands.append((f"тотал {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side)))
+            cands.append((f"тотал {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
+                          m["tover"] if side == "ТБ" else m["tunder"]))
         dec = decide(cands)
         self.tg.send((dec_head(dec) + "\n" if dec else "") +
                      f"🔮 ⚽ ПРОГНОЗ · {minute}'\n{head}\n{m['league']}\n{title}\n" + "\n".join(lines), route="fb")
