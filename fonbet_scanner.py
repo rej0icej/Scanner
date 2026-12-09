@@ -64,6 +64,7 @@ TT_ODDS = (1.30, 4.00)
 TT_MIN_POINTS = 18       # не считать value, пока в матче сыграно меньше очков
 TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель
 TT_RUN = 5               # СЕРИЯ: столько очков подряд
+TT_TG_KINDS = {"VALUE", "ПЕРЕЛОМ"}   # что слать в Telegram; СЕРИЯ и КАМБЭК — только на табло и в базу (это не ставки)
 TT_RISKY = ["лига про", "setka", "tt cup", "win cup", "tt elite", "pro league", "кубок"]
 # =========================================================
 
@@ -793,7 +794,9 @@ class TTScanner:
         risky = " ⚠️ лига с риском договорных" if t["risky"] else ""
         emit(f"{C['m']}{C['B']}[🏓 {kind}]{C['x']} {head}\n      {C['m']}{text}{C['x']}")
         pl = tt_prob_line(t)
-        self.tg.send(f"🏓 {kind}\n{head}\n{t['league']}{risky}\n{text}" + (f"\n{pl}" if pl else ""))
+        if kind in TT_TG_KINDS:
+            note = "" if kind == "VALUE" else "\nℹ️ Это наблюдение, а не совет на ставку"
+            self.tg.send(f"🏓 {kind}\n{head}\n{t['league']}{risky}\n{text}" + (f"\n{pl}" if pl else "") + note)
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (time.time(), t["id"], "ТТ " + kind, "", t["cur_no"], t["s1"], t["s2"], text))
         return True
