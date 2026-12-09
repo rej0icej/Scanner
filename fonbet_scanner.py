@@ -1528,7 +1528,7 @@ class TTLearn:
         self.db = db
         db.execute("""CREATE TABLE IF NOT EXISTS tt_pred(ts REAL, id INT, stage INT, kind TEXT, risky INT,
                       pm REAL, pk REAL, pf REAL, y REAL, PRIMARY KEY(id, stage, kind))""")
-        for col in ("c1", "c2"):
+        for col in ("c1", "c2", "line"):
             try:
                 db.execute(f"ALTER TABLE tt_pred ADD COLUMN {col} REAL DEFAULT 0")
             except sqlite3.Error:
@@ -1564,8 +1564,18 @@ class TTLearn:
             args.append(stage)
         self.db.execute(q, args)
 
+    def log_tover(self, t, pm, pk, line):
+        """Тотал очков: записываем шанс «больше» по модели и рынку на линии Фонбета — после матча сверим."""
+        self.db.execute("INSERT OR IGNORE INTO tt_pred(ts, id, stage, kind, risky, pm, pk, pf, y, c1, c2, line) "
+                        "VALUES(?,?,0,'tover',?,?,?,?,NULL,0,0,?)",
+                        (time.time(), t["id"], int(bool(t.get("risky"))), pm, pk, self.combine("tover", pm, pk), line))
+
+    def resolve_tover(self, mid, total):
+        self.db.execute("UPDATE tt_pred SET y = CASE WHEN ? > line THEN 1 ELSE 0 END "
+                        "WHERE id=? AND kind='tover' AND y IS NULL", (total, mid))
+
     def fit(self):
-        for kind in ("set", "match"):
+        for kind in ("set", "match", "tover"):
             rows = self.db.execute("SELECT pm, pk, y, c1, c2 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
                                    "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
             self.n[kind] = len(rows)
@@ -1627,7 +1637,7 @@ class TTLearn:
     def stats(self):
         """Точность: как часто фаворит прогноза побеждал; ошибка (Brier) у модели, рынка и итоговая; тотал."""
         out = []
-        for kind, title in (("set", "Следующий сет"), ("match", "Матч")):
+        for kind, title in (("set", "Следующий сет"), ("match", "Матч"), ("tover", "Тотал очков (больше/меньше линии)")):
             rows = self.db.execute("SELECT pm, pk, pf, y, c1, c2 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
                                    "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
             cx = [(c1 or 0.0, c2 or 0.0) for *_, c1, c2 in rows]
@@ -2151,16 +2161,23 @@ class TTScanner:
                               (t["id"], market, sel))
 
     def total_value(self, t, T):
+        try:
+            self.learn.log_tover(t, T["over"], T["mkt"], float(t["tline"]))
+        except (TypeError, ValueError):
+            pass
         # одна ставка на тотал за матч: линия двигается, но повторно (на другой линии или на ТМ после ТБ) не ставим
         if t["id"] in self.total_bet or self.db.execute(
                 "SELECT 1 FROM bets WHERE id=? AND market='ТТ Тотал' LIMIT 1", (t["id"],)).fetchone():
             self.total_bet.add(t["id"])
             return
+        learned = "tover" in self.learn.w
+        po = self.learn.combine("tover", T["over"], T["mkt"]) if learned else 0.35 * T["over"] + 0.65 * T["mkt"]
+        need = TT_EV_MIN if learned else TT_EV_MIN + 4     # пока не обучился — осторожнее
         for sel, odd, pmod, pmkt in (("ТБ", t["tover"], T["over"], T["mkt"]),
                                      ("ТМ", t["tunder"], 1 - T["over"], 1 - T["mkt"])):
-            p = BLEND * pmod + (1 - BLEND) * pmkt
+            p = po if sel == "ТБ" else 1 - po
             ev = (p * odd - 1) * 100
-            if ev < TT_EV_MIN or not (TT_ODDS[0] <= odd <= TT_ODDS[1]):
+            if ev < need or not (TT_ODDS[0] <= odd <= TT_ODDS[1]):
                 continue
             stake = round(BANK * min(MAX_STAKE, max(0.0, (p * odd - 1) / (odd - 1) * KELLY_FRAC)))
             if t["risky"]:
@@ -2207,6 +2224,7 @@ class TTScanner:
             self.learn.resolve(t["id"], "match", 1 if t["s1"] > t["s2"] else 0)
             if len(t["done"]) == t["s1"] + t["s2"]:
                 self.learn.resolve(t["id"], "total", sum(a + b for a, b in t["done"]))
+                self.learn.resolve_tover(t["id"], sum(a + b for a, b in t["done"]))
 
     def settle_sets(self, t, prev):
         for i, (a, b) in enumerate(t["done"], start=1):
