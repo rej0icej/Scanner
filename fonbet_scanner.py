@@ -79,7 +79,10 @@ SPORTS_ON = {"hockey": True, "tennis": True}   # хоккей и большой 
 TENNIS_ONLY = ("atp", "wta", "challenger", "челлендж", "атп", "вта")
 HOT_DROP_HOCKEY = 20      # 🔥 хоккей: кэф на победу упал на 20%+ без гола
 HOT_DROP_TENNIS = 25      # 🔥 большой теннис: кэф упал на 25%+ без смены счёта по сетам
-HOCKEY_BREW = 1.3         # 🔥 хоккей ГОЛ НАЗРЕВАЕТ: темп голов по кэфам вырос в 1.3 раза за 5 мин без гола
+HOCKEY_EV_MIN = 8         # хоккей VALUE: ожидаемая доходность от 8%
+HOCKEY_VALUE_MIN = (5, 56)  # минуты, в которые хоккейная модель ищет VALUE
+HOCKEY_BREW = 1.3
+HOCKEY_BREW_SOFT = 1.15   # обычный (без 🔥) ГОЛ НАЗРЕВАЕТ: темп вырос в 1.15 раза за 2–5 мин         # 🔥 хоккей ГОЛ НАЗРЕВАЕТ: темп голов по кэфам вырос в 1.3 раза за 5 мин без гола
 TENNIS_UPSET = 2.2        # 🔥 большой теннис: сет взял игрок, у которого кэф на матч был ≥ 2.2
 # Хоккей: без шорт-хоккея и мини-форматов («2x2», «3x5», «3x10», «Магнитка Опен», MNHL, «Дневной турнир №…»)
 HOCKEY_SKIP_RE = re.compile(r"\d+\s*[xх×]\s*\d+|шорт|short|опен|open|mnhl|турнир\s*№|кибер|cyber|esport|"
@@ -428,6 +431,7 @@ def db_open(name="football"):
     CREATE TABLE IF NOT EXISTS fb_obs(ts REAL, id INT, minute INT, s1 INT, s2 INT, g10 REAL, rate REAL,
         corners REAL, odrop REAL, rc INT, goal10 INT);
     CREATE INDEX IF NOT EXISTS fb_obs_id ON fb_obs(id, ts);
+    CREATE TABLE IF NOT EXISTS hk_anchor(id INT PRIMARY KEY, lh REAL, la REAL, src TEXT, ts REAL);
     CREATE TABLE IF NOT EXISTS bets(ts REAL, id INT, match TEXT, market TEXT, sel TEXT, line TEXT,
         odd REAL, p REAL, ev REAL, stake REAL, minute INT, s1 INT, s2 INT,
         close_odd REAL, fs1 INT, fs2 INT, result TEXT, pnl REAL, UNIQUE(id, market, sel, line));
@@ -2257,6 +2261,129 @@ class SportScanner:
         self.icon = "🏒" if sport == "hockey" else "🎾"
         self.root = "хоккей" if sport == "hockey" else "теннис"
         self.last, self.hist, self.cool, self.fc_sent, self.brk = {}, {}, {}, set(), {}
+        self.anchor, self.reg, self.bet_mk, self.gone = {}, {}, set(), {}
+
+    # --- хоккей: своя модель (сила команд до матча + время + счёт) ---
+    def hk_set_anchor(self, m, pre):
+        """Ожидаемые голы хозяев и гостей за 60 минут — запоминаем по линии ДО матча (или в первые минуты)."""
+        mid = m["id"]
+        if mid in self.anchor:
+            return
+        row = self.db.execute("SELECT lh, la, src FROM hk_anchor WHERE id=?", (mid,)).fetchone()
+        if row:
+            self.anchor[mid] = row
+            return
+        if not (m["p1"] and m["x"] and m["p2"] and m["tline"]):
+            return
+        minute = 0 if pre else (m["minute"] or 0)
+        if not pre and (minute > 5 or m["s1"] + m["s2"] > 0):
+            src = "live"               # начали следить уже по ходу матча — опора слабее
+        else:
+            src = "pre"
+        mm = dict(m, minute=minute)
+        pr = fb_probs(mm, full=60)
+        if not pr:
+            return
+        k = 60 / max(1.0, 60 - minute)
+        lh, la = pr["lam"] * pr["share"] * k, pr["lam"] * (1 - pr["share"]) * k
+        self.anchor[mid] = (lh, la, src)
+        self.db.execute("INSERT OR REPLACE INTO hk_anchor VALUES(?,?,?,?,?)", (mid, lh, la, src, time.time()))
+
+    def hk_model(self, m):
+        a = self.anchor.get(m["id"])
+        if not a or m["minute"] is None:
+            return None
+        lh, la, src = a
+        minute = min(60, m["minute"])
+        rem = max(0.5, 60 - minute)
+        h, w = lh * rem / 60, la * rem / 60
+        d = m["s1"] - m["s2"]
+        if minute >= 40 and d:                 # 3-й период: проигрывающий давит, ведущий закрывается
+            if d < 0:
+                h, w = h * 1.12, w * 0.95
+            else:
+                h, w = h * 0.95, w * 1.12
+        if 1 <= abs(d) <= 2:                   # пустые ворота в последние ~3 минуты
+            frac = max(0.0, 60 - max(minute, 57)) / rem
+            trail, lead = 1 + 1.5 * frac, 1 + 2.5 * frac
+            h, w = (h * trail, w * lead) if d < 0 else (h * lead, w * trail)
+        return h, w, src
+
+    def hk_value(self, m):
+        if not (HOCKEY_VALUE_MIN[0] <= (m["minute"] or 0) <= HOCKEY_VALUE_MIN[1]) or m["stopped"]:
+            return
+        mod = self.hk_model(m)
+        if not mod:
+            return
+        h, w, src = mod
+        out = []
+        if m["p1"] and m["x"] and m["p2"]:
+            ph, pd, pa = outcome(m["s1"], m["s2"], h, w)
+            inv = [1 / m["p1"], 1 / m["x"], 1 / m["p2"]]
+            mk = [i / sum(inv) for i in inv]
+            out += [("1X2", "П1", "", m["p1"], ph, mk[0]), ("1X2", "X", "", m["x"], pd, mk[1]),
+                    ("1X2", "П2", "", m["p2"], pa, mk[2])]
+        if m["tline"] and m["tover"] and m["tunder"]:
+            try:
+                L = float(m["tline"])
+            except ValueError:
+                L = None
+            if L is not None and L % 1 == 0.5:
+                need = int(L - (m["s1"] + m["s2"]) + 0.5)
+                if need > 0:
+                    po = p_at_least(need, h + w)
+                    inv = [1 / m["tover"], 1 / m["tunder"]]
+                    out += [("Тотал", "ТБ", m["tline"], m["tover"], po, inv[0] / sum(inv)),
+                            ("Тотал", "ТМ", m["tline"], m["tunder"], 1 - po, inv[1] / sum(inv))]
+        blend = BLEND if src == "pre" else BLEND * 0.6
+        for market, sel, line, odd, pmod, pmkt in out:
+            if (m["id"], market) in self.bet_mk:
+                continue
+            if abs(pmod - pmkt) > 0.25:        # слишком большое расхождение — скорее рынок знает то, чего не знает модель
+                continue
+            p = blend * pmod + (1 - blend) * pmkt
+            ev = (p * odd - 1) * 100
+            if ev < HOCKEY_EV_MIN or not (VALUE_ODDS[0] <= odd <= VALUE_ODDS[1]):
+                continue
+            kelly = (p * odd - 1) / (odd - 1) * KELLY_FRAC
+            stake = round(BANK * min(MAX_STAKE, max(0.0, kelly)))
+            cur = self.db.execute("INSERT OR IGNORE INTO bets VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                  (time.time(), m["id"], f"{m['t1']} - {m['t2']}", market, sel, line or "",
+                                   odd, round(p, 4), round(ev, 1), stake, m["minute"], m["s1"], m["s2"],
+                                   odd, None, None, None, None))
+            self.bet_mk.add((m["id"], market))
+            if not cur.rowcount or self.hk_muted(market):
+                continue
+            ah, aa, _ = self.anchor[m["id"]]
+            self.send(m, "VALUE", f"{sel}{(' ' + line) if line else ''} @ {odd} (осн. время)\n"
+                      f"Наша вероятность {pct(p)} · модель {pct(pmod)} · рынок {pct(pmkt)}\n"
+                      f"Модель: сила команд до матча (ждали {ah:.1f}:{aa:.1f} за игру) + время + счёт"
+                      + ("" if src == "pre" else ", опора по ходу матча — осторожнее") +
+                      f"\nEV +{ev:.0f}% · ставка {stake} ({stake / BANK * 100:.1f}% банка) · "
+                      f"брать от {round((1 + HOCKEY_EV_MIN / 100) / p, 2)}", (m["id"], "value", market), hot=True)
+
+    def hk_muted(self, market):
+        v = self.db.execute("SELECT count(*), sum(pnl), sum(stake) FROM bets WHERE market=? AND result IS NOT NULL",
+                            (market,)).fetchone()
+        return bool(v and v[0] >= VALUE_MUTE_N and v[2] and v[1] / v[2] * 100 < VALUE_MUTE_ROI)
+
+    def hk_settle(self, mid, m):
+        rows = self.db.execute("SELECT rowid, market, sel, line, odd, stake FROM bets WHERE id=? AND result IS NULL",
+                               (mid,)).fetchall()
+        if not rows:
+            return
+        f1, f2 = self.reg.get(mid, (m["s1"], m["s2"]))
+        for rowid, market, sel, line, odd, stake in rows:
+            if market == "1X2":
+                win = (sel == "П1" and f1 > f2) or (sel == "X" and f1 == f2) or (sel == "П2" and f1 < f2)
+            else:
+                win = (f1 + f2 > float(line)) == (sel == "ТБ")
+            pnl = stake * (odd - 1) if win else -stake
+            self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
+                            (f1, f2, "WIN" if win else "LOSE", round(pnl, 2), rowid))
+            if not self.hk_muted(market):
+                self.tg.send(f"{'✅' if win else '❌'} 🏒 {m['t1']} {f1}:{f2} {m['t2']} (осн. время)\n"
+                             f"{sel}{(' ' + line) if line else ''} @ {odd}: {pnl:+.0f}", route="hockey")
 
     def segments(self, line):
         roots = {i for i, x in line.sports.items() if str(x.get("name", "")).strip().lower() == self.root}
@@ -2354,6 +2481,8 @@ class SportScanner:
                 stage = pre_stage(st - now)
                 if stage:
                     m = self.parse(e, line.miscs.get(e["id"]) or {}, line, False, segs[e["sportId"]])
+                    if self.sport == "hockey":
+                        self.hk_set_anchor(m, True)
                     p = (1 / m["p1"]) / (1 / m["p1"] + 1 / m["p2"]) if m["p1"] and m["p2"] else None
                     if pre_gate(self.__dict__.setdefault("pre_gate", {}), m["id"], stage, p):
                         self.fc(m, f"pre{stage}", f"За {stage} мин до начала (старт {datetime.fromtimestamp(st):%H:%M})")
@@ -2408,19 +2537,48 @@ class SportScanner:
                         self.send(m, "КЭФ", f"Кэф на {name}: {a:.2f} → {b:.2f} (−{drop:.0f}%) "
                                   f"за {round((now - ts_old) / 60)} мин без смены счёта — {why}"
                                   + (" (очень сильное движение)" if big else ""), (mid, "odds", side, big), hot=big)
-            # хоккей: ГОЛ НАЗРЕВАЕТ — темп голов по линии растёт без гола
-            if self.sport == "hockey" and m["minute"] is not None and not m["stopped"] and m["minute"] < 58:
+            # хоккей: своя модель, VALUE, ГОЛ НАЗРЕВАЕТ, концовка
+            if self.sport == "hockey" and m["minute"] is not None:
+                self.hk_set_anchor(m, False)
+                if m["minute"] < 60 and not m["fin"]:
+                    self.reg[mid] = (m["s1"], m["s2"])
+                self.hk_value(m)
+            if self.sport == "hockey" and m["minute"] is not None and not m["stopped"] and m["minute"] < 55:
                 pr = fb_probs(m, full=60)
                 if pr:
                     m["rate"] = pr["lam"] / max(1.0, 60 - m["minute"])
-                    if old and old.get("rate") and now - ts_old >= ODDS_WINDOW * 0.6:
-                        ratio = m["rate"] / old["rate"]
+                    # сравниваем с темпом 2–5 минут назад (без гола в этом окне — история чистится на голе)
+                    ref = next(((t, x) for t, x in h if 120 <= now - t <= 300 and x.get("rate")), (None, None))
+                    if ref[1]:
+                        ratio = m["rate"] / ref[1]["rate"]
                         g5 = 1 - math.exp(-m["rate"] * 5)
-                        if ratio >= HOCKEY_BREW and g5 >= 0.25:
+                        fav = "p1" if (m["p1"] or 99) < (m["p2"] or 99) else "p2"
+                        a, b = ref[1].get(fav), m.get(fav)
+                        fdrop = (a - b) / a * 100 if a and b else 0
+                        if (ratio >= HOCKEY_BREW_SOFT and g5 >= 0.25) or (fdrop >= 8 and g5 >= 0.3):
+                            mod = self.hk_model(m)
+                            extra = ""
+                            if mod:
+                                extra = f"\nНаша модель: до конца осн. времени ждём ещё ~{mod[0] + mod[1]:.1f} гола"
+                            why = []
+                            if ratio >= HOCKEY_BREW_SOFT:
+                                why.append(f"темп голов по кэфам вырос в {ratio:.2f} раза")
+                            if fdrop >= 8:
+                                why.append(f"кэф фаворита упал на {fdrop:.0f}%")
                             self.send(m, "ГОЛ НАЗРЕВАЕТ",
-                                      f"Темп голов по кэфам вырос в {ratio:.1f} раза за {round((now - ts_old) / 60)} мин "
-                                      f"без гола\nГол за 5 мин: {pct(g5)} · за 10 мин: {pct(1 - math.exp(-m['rate'] * 10))}",
-                                      (mid, "brew"), hot=True)
+                                      f"{'; '.join(why).capitalize()} за {round((now - ref[0]) / 60)} мин без гола\n"
+                                      f"Гол за 5 мин: {pct(g5)} · за 10 мин: {pct(1 - math.exp(-m['rate'] * 10))}{extra}",
+                                      (mid, "brew"), hot=ratio >= HOCKEY_BREW or fdrop >= 12)
+            # хоккей: концовка — проигрывающий на 1–2 шайбы, скоро пустые ворота
+            if (self.sport == "hockey" and m["minute"] is not None and 55 <= m["minute"] <= 58
+                    and 1 <= abs(m["s1"] - m["s2"]) <= 2 and not m["fin"]):
+                mod = self.hk_model(m)
+                if mod:
+                    pg = 1 - math.exp(-(mod[0] + mod[1]))
+                    trail = m["t1"] if m["s1"] < m["s2"] else m["t2"]
+                    self.send(m, "КОНЦОВКА", f"{trail} проигрывает {abs(m['s1'] - m['s2'])} — скоро снимут вратаря\n"
+                              f"Ещё хотя бы один гол в осн. время: {pct(pg)} (пустые ворота дают голы в обе стороны)",
+                              (mid, "end"), hot=pg >= 0.6)
             # хоккей: прогноз в перерывах и на 10/30/50-й минуте
             if self.sport == "hockey" and m["minute"] is not None:
                 if m["stopped"] and m["minute"] >= 19:
@@ -2435,8 +2593,18 @@ class SportScanner:
                     if stage <= m["minute"] < stage + 2 and not m["stopped"]:
                         self.fc(m, stage, f"{m['minute']}' — что дальше")
         for mid in [k for k in self.last if k not in seen]:
-            self.last.pop(mid, None)
+            gone = self.last.pop(mid, None)
             self.hist.pop(mid, None)
+            if self.sport == "hockey" and gone:
+                self.gone[mid] = (now, gone)
+        # рассчитываем ставки, только если матч пропал из live больше чем на 10 минут (не мигание линии)
+        for mid in list(self.gone):
+            if mid in seen:
+                self.gone.pop(mid)
+            elif now - self.gone[mid][0] > 600:
+                self.hk_settle(mid, self.gone.pop(mid)[1])
+                self.reg.pop(mid, None)
+                self.anchor.pop(mid, None)
         self.db.commit()
 
 
