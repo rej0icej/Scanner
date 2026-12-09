@@ -986,6 +986,37 @@ def hl_probe2():
     print("Сохранено в hl_probe2.json")
 
 
+def dump_tt():
+    """Разведка настольного тенниса: сырые данные 3 live-матчей (счёт, сеты, кэфы, подсобытия)."""
+    feed, line = Feed(), Line()
+    d, full = feed.fetch()
+    line.apply(d, full)
+    roots = {i for i, s_ in line.sports.items() if "настольный теннис" in str(s_.get("name", "")).lower()}
+    segs = {i: s_.get("name") for i, s_ in line.sports.items() if s_.get("parentId") in roots}
+    live = [e for e in line.events.values() if e.get("sportId") in segs and not e.get("parentId")
+            and str(e.get("place", "")).lower() == "live"]
+    print(f"Лиг настольного тенниса: {len(segs)}, live-матчей: {len(live)}")
+    out = []
+    for e in live[:3]:
+        kids = [k for k in line.events.values() if k.get("parentId") == e["id"]]
+        fs = line.factors.get(e["id"], {})
+        rec = {"league": segs[e["sportId"]], "event": e, "misc": line.miscs.get(e["id"]),
+               "factors": list(fs.values())[:25],
+               "kids": [{"name": k.get("name"), "kind": k.get("kind"), "misc": line.miscs.get(k["id"]),
+                         "factors": list(line.factors.get(k["id"], {}).values())[:8]} for k in kids[:6]]}
+        out.append(rec)
+        print(f"\n== {e.get('team1')} – {e.get('team2')}  ({segs[e['sportId']]})")
+        print("misc:", json.dumps(line.miscs.get(e["id"]), ensure_ascii=False))
+        print("кэфы:", " ".join(f"{f.get('f')}={f.get('v')}{('/' + str(f['pt'])) if f.get('pt') else ''}"
+                                for f in list(fs.values())[:14]))
+        for k in kids[:4]:
+            km = line.miscs.get(k["id"]) or {}
+            kf = " ".join(f"{f.get('f')}={f.get('v')}" for f in list(line.factors.get(k["id"], {}).values())[:4])
+            print(f"  └ {k.get('name')}: счёт {km.get('score1')}-{km.get('score2')}  {kf}")
+    with open(os.path.join(DIR, "tt_dump.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=1)
+
+
 def apply_cfg():
     global TG_TOKEN, BANK
     cfg = load_cfg()
@@ -997,6 +1028,6 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     apply_cfg()
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump}.get(cmd, run)()
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
