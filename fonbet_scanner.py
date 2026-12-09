@@ -1743,6 +1743,7 @@ class TTScanner:
         self.adj = {}        # (id, сет) -> (поправка, объяснения, p с поправкой)
         self.learn = TTLearn(db)
         self.total_bet = set()
+        self.track = {}     # id -> что обещали в прогнозах (сеты, тотал, матч) — потом шлём, прошло или нет
         # чистка: раньше на тотал матча могло записаться несколько ставок (на каждую новую линию) — оставляем первую
         db.execute("""DELETE FROM bets WHERE market='ТТ Тотал' AND rowid NOT IN
                       (SELECT min(rowid) FROM bets WHERE market='ТТ Тотал' GROUP BY id)""")
@@ -2087,7 +2088,14 @@ class TTScanner:
             hot = abs(nxt - 0.5) >= 0.15 or abs(pr.get("adj") or 0) >= TT_HIST_SIGNAL
             text = (f"Идёт {t['cur_no']}-й сет — прогноз наперёд:\n" + tt_ahead_line(t)
                     + "".join("\n• " + w for w in (pr.get("why") or [])))
-            self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""))
+            if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else "")) \
+                    and TT_TG_KINDS is not None and "ПРОГНОЗ" in TT_TG_KINDS and FORECASTS != "off":
+                tr = self.track.setdefault(t["id"], {"sets": {}, "n": 0, "ok": 0})
+                for k, (pl, w, _) in fut:
+                    tr["sets"][k] = w                      # последний прогноз на этот сет
+                if pr.get("total"):
+                    tr["total"] = (pr["total"]["line"], pr["total"]["over"])
+                tr["match"] = pr["match"]
             return
         hot = max(pr["set"], 1 - pr["set"]) >= 0.65 or (mk is not None and abs(pr["set"] - mk) >= 0.08) \
             or abs(pr.get("adj") or 0) >= TT_HIST_SIGNAL
@@ -2289,13 +2297,56 @@ class TTScanner:
             self.lows.pop((t["id"], i), None)
             if i > len(prev["done"]):
                 self._settle(t, f"ТТ Сет{i}", a > b)
+                self.track_set(t, i, a, b)
         if t["fin"] and not prev["fin"]:
+            self.track_final(t)
             self.learn_resolve(t)
             self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
             self.settle_total(t)
             self.hist.add(t, t.get("risky", False), t.get("league", ""))
 
+    def track_set(self, t, i, a, b):
+        """Итог прогноза на сет: прошло или нет — сразу, как сет закончился."""
+        tr = self.track.get(t["id"])
+        if not tr or i not in tr["sets"]:
+            return
+        w = tr["sets"].pop(i)
+        fav, pf = (t["t1"], w) if w >= 0.5 else (t["t2"], 1 - w)
+        winner = t["t1"] if a > b else t["t2"]
+        ok = winner == fav
+        tr["n"] += 1
+        tr["ok"] += ok
+        self.tg.send(f"{'✅' if ok else '❌'} 🏓 ИТОГ ПРОГНОЗА · {i}-й сет\n{t['t1']} – {t['t2']}\n"
+                     f"Сет {a}:{b} — взял {winner}. Прогноз был: {fav} {pct(pf)}", route="tt")
+
+    def track_final(self, t):
+        """В конце матча: тотал очков, матч и сколько сетов угадано."""
+        tr = self.track.pop(t["id"], None)
+        if not tr or t["s1"] == t["s2"] or max(t["s1"], t["s2"]) < 3:
+            return
+        pts = sum(a + b for a, b in t["done"])
+        lines = [f"🏁 🏓 ИТОГ МАТЧА · {t['t1']} – {t['t2']}",
+                 f"Счёт по сетам {t['s1']}:{t['s2']}, очков всего {pts}"]
+        if tr["n"]:
+            lines.append(f"Сеты: угадано {tr['ok']} из {tr['n']}")
+        if tr.get("total"):
+            L, over = tr["total"]
+            try:
+                L = float(L)
+                side, pp = ("ТБ", over) if over >= 0.5 else ("ТМ", 1 - over)
+                hit = pts > L if side == "ТБ" else pts < L
+                lines.append(f"{'✅' if hit else '❌'} Тотал: прогноз {side} {L:g} ({pct(pp)}) — сыграно {pts}")
+            except (TypeError, ValueError):
+                pass
+        if tr.get("match") is not None:
+            m = tr["match"]
+            fav, pf = (t["t1"], m) if m >= 0.5 else (t["t2"], 1 - m)
+            winner = t["t1"] if t["s1"] > t["s2"] else t["t2"]
+            lines.append(f"{'✅' if winner == fav else '❌'} Матч: прогноз {fav} {pct(pf)} — выиграл {winner}")
+        self.tg.send("\n".join(lines), route="tt")
+
     def settle_match(self, t):
+        self.track_final(t)
         self.learn_resolve(t)
         if t["s1"] != t["s2"] and max(t["s1"], t["s2"]) >= 3:
             self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
