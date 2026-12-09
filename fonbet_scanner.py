@@ -95,10 +95,11 @@ HOCKEY_SKIP_RE = re.compile(r"\d+\s*[xх×]\s*\d+|шорт|short|опен|open|m
                             r"симуляц|виртуал|virtual|3\s*на\s*3|2\s*на\s*2", re.I)
 TENNIS_SKIP = ("itf", "итф", "utr", "exhibition", "выставоч")
 ROUTE_NAMES = {"fb": "⚽ футбол", "tt": "🏓 настольный теннис", "hockey": "🏒 хоккей", "tennis": "🎾 большой теннис",
+               "cyber": "🎮 киберфутбол",
                "hot": "🔥 только важное (копия)"}
-SPORT_ROUTES = ("fb", "tt", "hockey", "tennis")
+SPORT_ROUTES = ("fb", "tt", "hockey", "tennis", "cyber")
 BOT_ROUTES = SPORT_ROUTES + ("hot",)              # у каждого может быть свой бот (hot — копии важного 🔥)
-ROUTE_CMDS = {"/football": "fb", "/tt": "tt", "/hockey": "hockey", "/tennis": "tennis", "/hot": "hot"}
+ROUTE_CMDS = {"/football": "fb", "/tt": "tt", "/hockey": "hockey", "/tennis": "tennis", "/cyber": "cyber", "/hot": "hot"}
 # В Telegram по настольному теннису — только весомое: прогноз ПЕРЕД сетом (кто возьмёт следующий сет, матч,
 # тотал очков), прогноз до начала, высокий шанс камбэка, VALUE и отчёт обучения. Ход текущего сета — только табло.
 TT_AHEAD_ONLY = True     # настольный теннис: только live и только НАПЕРЁД — следующие сеты и тотал очков (идущий сет не трогаем)
@@ -451,6 +452,55 @@ class Line:
                 "rc": str(m.get("rc") or ""),
                 "start": e.get("startTime"),
             })
+        return out
+
+
+    def cyber_matches(self):
+        """Киберфутбол: матчи игроков с никами («Италия (Henry)»), live и ближайшие до начала."""
+        sp = self.sports
+        segs = {}
+        for i, x in sp.items():
+            par = sp.get(x.get("parentId"), {})
+            low, plow = str(x.get("name", "")).lower(), str(par.get("name", "")).lower()
+            if "футбол" in plow or "футбол" in low or "fifa" in low or "fc 2" in low:
+                if "симуляц" in low or "виртуал" in low or "virtual" in low:
+                    continue
+                segs[i] = str(x.get("name", ""))
+        now, out = time.time(), []
+        for e in self.events.values():
+            if e.get("parentId") or e.get("sportId") not in segs:
+                continue
+            t1, t2 = str(e.get("team1", "")), str(e.get("team2", ""))
+            n1, n2 = CYBER_NICK.search(t1), CYBER_NICK.search(t2)
+            if not (n1 and n2):
+                continue
+            live = str(e.get("place", "")).lower() == "live"
+            st = e.get("startTime") or 0
+            if not live and not (0 < st - now < 20 * 60):
+                continue
+            m = self.miscs.get(e["id"]) or {}
+            fs = self.factors.get(e["id"], {})
+            odd = lambda f: (fs.get(f) or {}).get("v")
+            tline = tover = tunder = None
+            best = 99
+            for fo, fu in TOTAL_PAIRS:
+                o, u = fs.get(fo), fs.get(fu)
+                if o and u and o.get("v") and o.get("pt") is not None and abs(o["v"] - 1.9) < best:
+                    best = abs(o["v"] - 1.9)
+                    tline, tover, tunder = float(o["pt"]), o["v"], u.get("v")
+            sec, ts = m.get("timerSeconds"), m.get("timerUpdateTimestampMsec")
+            el = None
+            if sec is not None:
+                el = int(sec) / 60
+                if ts and m.get("timerDirection", 1) == 1:
+                    el += max(0.0, now - ts / 1000) / 60
+            out.append({"id": e["id"], "t1": t1, "t2": t2,
+                        "n1": n1.group(0).strip("() "), "n2": n2.group(0).strip("() "),
+                        "league": segs[e["sportId"]], "live": live, "start": st, "el": el,
+                        "comment": str(m.get("comment", "")),
+                        "s1": int(m.get("score1") or 0), "s2": int(m.get("score2") or 0),
+                        "p1": odd(F_P1), "x": odd(F_X), "p2": odd(F_P2),
+                        "tline": tline, "tover": tover, "tunder": tunder})
         return out
 
 
@@ -4870,12 +4920,15 @@ def render_board(sc, tt, feed):
 
 def bot_answer(text, sc, tt):
     q = text.strip().lower().lstrip("/")
+    if q in ("кибер", "киберфутбол", "cyber"):
+        return CY_REF[0].report() if CY_REF else "🎮 Киберфутбол выключен (включить: setup → виды спорта → кибер)."
     if q in ("", "start", "help", "помощь", "?"):
         return ("Напишите:\n• тт — настольный теннис: шансы взять сет и матч\n"
                 "• прогноз — теннис ДО начала: шанс на матч, сеты, вероятный счёт\n"
                 "• футбол — кто забьёт следующий гол, шанс гола за 10 мин\n"
                 "• хоккей · теннис — live с шансами\n"
-                "Чаты: добавьте бота в группу и напишите там /football, /tt, /hockey, /tennis или /hot (важное).\n"
+                "• кибер — киберфутбол: сколько матчей и игроков в базе\n"
+                "Чаты: добавьте бота в группу и напишите там /football, /tt, /hockey, /tennis, /cyber или /hot (важное).\n"
                 "/where — куда что приходит, /reset — отвязать чат\n"
                 "• обучение — насколько точны прогнозы по теннису и чему сканер научился\n"
                 "• сводка — все решения за сутки и проверка «серий»\n"
@@ -4957,10 +5010,214 @@ def single_instance():
 
 STATE_KEEP = 4 * 3600    # состояние старше 4 часов при запуске не подхватываем
 STATE_EVERY = 30         # как часто сохранять (с)
+CY_MIN = 12          # матчей в базе у КАЖДОГО игрока, после которых шлём прогнозы (до этого — молча учимся)
+CY_K = 8             # осторожность рейтинга: столько «средних» матчей подмешано к каждому игроку
+CY_DAYS = 7          # рейтинг — по свежим матчам (за 7 дней)
+
+
+def cy_dur(league):
+    """Длина матча в минутах по названию лиги: «2x4 мин», «8 мин», «12 минут»."""
+    m = re.search(r"(\d)\s*[xх×]\s*(\d{1,2})", league)
+    if m:
+        return int(m.group(1)) * int(m.group(2))
+    m = re.search(r"(\d{1,2})\s*мин", league.lower())
+    return int(m.group(1)) if m else None
+
+
+CY_REF = []
+
+
+class CyberScanner:
+    """🎮 Киберфутбол 24/7. Рейтинг каждого игрока (ник) по забитым и пропущенным за 7 дней →
+    шансы на исход и тотал (распределение Пуассона на оставшееся время) + рынок Фонбета.
+    Прогноз — в начале матча и в перерыве, коротко, с решением; итог — с ✅/❌. Пока у игроков мало матчей — молча копит базу."""
+    sport, icon = "cyber", "🎮"
+
+    def __init__(self, db, tg):
+        self.db, self.tg = db, tg
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS cy_match(id INTEGER PRIMARY KEY, ts REAL, league TEXT, dur REAL,
+            n1 TEXT, n2 TEXT, g1 INT, g2 INT, p1 REAL, x REAL, p2 REAL, tline REAL, tover REAL, tunder REAL);
+        CREATE INDEX IF NOT EXISTS cy_n1 ON cy_match(n1, ts);
+        CREATE INDEX IF NOT EXISTS cy_n2 ON cy_match(n2, ts);
+        CREATE TABLE IF NOT EXISTS cy_fmt(league TEXT PRIMARY KEY, dur REAL);
+        """)
+        self.last, self.sent, self.track, self.opens = {}, set(), {}, {}
+        self.seen_live, self.rt_ts, self.rt = {}, 0, None
+
+    # --- рейтинг ---
+    def ratings(self):
+        if self.rt and time.time() - self.rt_ts < 120:
+            return self.rt
+        rows = self.db.execute("SELECT n1, n2, g1, g2, dur FROM cy_match WHERE ts > ?",
+                               (time.time() - CY_DAYS * 86400,)).fetchall()
+        st, tot, mins = {}, 0.0, 0.0
+        for n1, n2, g1, g2, dur in rows:
+            dur = dur or 10
+            for a, b, ga, gb in ((n1, n2, g1, g2), (n2, n1, g2, g1)):
+                v = st.setdefault(a, [0, 0.0, 0.0, 0.0])   # матчей, забито, пропущено, минут
+                v[0] += 1; v[1] += ga; v[2] += gb; v[3] += dur
+            tot += g1 + g2; mins += 2 * dur
+        mu = tot / mins if mins else 0.25          # голов на игрока в минуту
+        self.rt, self.rt_ts = (st, mu), time.time()
+        return self.rt
+
+    def lam(self, a, b, minutes):
+        st, mu = self.ratings()
+        va, vb = st.get(a, [0, 0, 0, 0]), st.get(b, [0, 0, 0, 0])
+        k = CY_K * 10
+        att = (va[1] + mu * k) / (va[3] + k) / mu if mu else 1
+        dfn = (vb[2] + mu * k) / (vb[3] + k) / mu if mu else 1
+        return max(0.01, mu * att * dfn * minutes)
+
+    def nmatch(self, n):
+        v = self.ratings()[0].get(n)
+        return v[0] if v else 0
+
+    def probs(self, m, dur, el):
+        rem = max(0.0, dur - (el or 0))
+        l1, l2 = self.lam(m["n1"], m["n2"], rem), self.lam(m["n2"], m["n1"], rem)
+        g = [[pois(i, l1) * pois(j, l2) for j in range(16)] for i in range(16)]
+        w1 = sum(g[i][j] for i in range(16) for j in range(16) if m["s1"] + i > m["s2"] + j)
+        w2 = sum(g[i][j] for i in range(16) for j in range(16) if m["s1"] + i < m["s2"] + j)
+        out = {"w1": w1, "x": max(0.0, 1 - w1 - w2), "w2": w2, "mean": m["s1"] + m["s2"] + l1 + l2}
+        if m.get("tline") is not None:
+            need = m["tline"] - (m["s1"] + m["s2"])
+            out["over"] = 1 - sum(pois(k, l1 + l2) for k in range(int(math.floor(need)) + 1)) if need > 0 else 1.0
+        return out
+
+    # --- поток ---
+    def dur_of(self, m):
+        d = cy_dur(m["league"])
+        if d:
+            return d
+        r = self.db.execute("SELECT dur FROM cy_fmt WHERE league=?", (m["league"],)).fetchone()
+        return r[0] if r and r[0] and r[0] >= 4 else 10
+
+    def process(self, line):
+        ms = line.cyber_matches()
+        live_ids = set()
+        now = time.time()
+        for m in ms:
+            if not m["live"]:
+                if m["p1"] and m["p2"]:
+                    self.opens[m["id"]] = (m["p1"], m["x"], m["p2"], m["tline"], m["tover"], m["tunder"])
+                continue
+            live_ids.add(m["id"])
+            self.seen_live.setdefault(m["id"], now)
+            if m["el"] is None:
+                m["el"] = (now - self.seen_live[m["id"]]) / 60
+            if m["id"] not in self.opens and m["p1"] and m["p2"] and m["el"] < 1.5:
+                self.opens[m["id"]] = (m["p1"], m["x"], m["p2"], m["tline"], m["tover"], m["tunder"])
+            self.last[m["id"]] = dict(m, seen=now)
+            dur = self.dur_of(m)
+            stage = 1 if m["el"] < dur * 0.15 else 2 if "перерыв" in m["comment"].lower() or dur * 0.45 <= m["el"] < dur * 0.6 else 0
+            if stage and (m["id"], stage) not in self.sent:
+                self.forecast(m, dur, stage)
+        for mid in [k for k, v in self.last.items() if k not in live_ids and now - v["seen"] > 45]:
+            self.finish(self.last.pop(mid))
+            self.seen_live.pop(mid, None)
+        if len(self.opens) > 3000:
+            self.opens.clear()
+        self.db.commit()
+
+    def forecast(self, m, dur, stage):
+        self.sent.add((m["id"], stage))
+        if len(self.sent) > 20000:
+            self.sent.clear()
+        if min(self.nmatch(m["n1"]), self.nmatch(m["n2"])) < CY_MIN:
+            return                      # мало данных по игрокам — учимся молча
+        pr = self.probs(m, dur, m["el"])
+        cands = []
+        if m["p1"] and m["p2"] and m["x"]:
+            inv = [1 / m["p1"], 1 / m["x"], 1 / m["p2"]]
+            mk = [v / sum(inv) for v in inv]
+            mod = [pr["w1"], pr["x"], pr["w2"]]
+            q = [BLEND * a + (1 - BLEND) * b for a, b in zip(mod, mk)]
+            names = (m["n1"], "ничья", m["n2"])
+            odds = (m["p1"], m["x"], m["p2"])
+            i = max(range(3), key=lambda j: q[j])
+            cands.append((f"исход — {names[i]}", q[i], 3, ("m3", i), odds[i], mod[i]))
+        if pr.get("over") is not None and m["tover"] and m["tunder"]:
+            mk = (1 / m["tover"]) / (1 / m["tover"] + 1 / m["tunder"])
+            q = BLEND * pr["over"] + (1 - BLEND) * mk
+            side = "ТБ" if q >= 0.5 else "ТМ"
+            cands.append((f"тотал {side} {m['tline']:g}", max(q, 1 - q), 2, ("tot", m["tline"], side),
+                          m["tover"] if side == "ТБ" else m["tunder"], pr["over"] if side == "ТБ" else 1 - pr["over"]))
+        if not cands:
+            return
+        cands = calib_cands(self.db, cands)
+        decs = [d for d in (decide([c]) for c in cands) if d]
+        if not decs:
+            return
+        when = "старт" if stage == 1 else "перерыв"
+        rows = []
+        for d in decs:
+            odd = f" @ {d['odd']}" if d.get("odd") else ""
+            rows.append(f"{d['label'][0].upper() + d['label'][1:]}: {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
+        text = (f"🎮 {m['t1']} – {m['t2']} · {m['s1']}:{m['s2']}, {when} ({dur:g} мин)\n"
+                f"ждём голов ~{pr['mean']:.1f}\n" + "\n".join(rows))
+        emit(f"[🎮 ПРОГНОЗ] {text}")
+        self.tg.send(text, route="cyber")
+        tr = self.track.setdefault(m["id"], {"dec": [], "t": f"{m['t1']} – {m['t2']}"})
+        keys = {tuple(x["key"]) for x in tr["dec"]}
+        tr["dec"] += [d for d in decs if d["lvl"] != "ПРОПУСК" and tuple(d["key"]) not in keys]
+
+    def finish(self, m):
+        dur = self.dur_of(m)
+        if (m["el"] or 0) < dur * 0.8:
+            self.track.pop(m["id"], None)
+            return                      # матч пропал рано — не знаем итога
+        if not cy_dur(m["league"]):
+            r = self.db.execute("SELECT dur FROM cy_fmt WHERE league=?", (m["league"],)).fetchone()
+            d0 = max(r[0] if r else 0, round(m["el"]))
+            self.db.execute("INSERT OR REPLACE INTO cy_fmt VALUES(?,?)", (m["league"], d0))
+        o = self.opens.pop(m["id"], None) or (None,) * 6
+        self.db.execute("INSERT OR IGNORE INTO cy_match VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (m["id"], time.time(), m["league"], dur, m["n1"], m["n2"], m["s1"], m["s2"], *o))
+        self.rt_ts = 0
+        tr = self.track.pop(m["id"], None)
+        if not tr or not tr["dec"]:
+            return
+        g1, g2 = m["s1"], m["s2"]
+
+        def ok(key):
+            if key[0] == "m3":
+                return (g1 > g2, g1 == g2, g1 < g2)[key[1]]
+            if key[0] == "tot":
+                return (g1 + g2 > key[1]) == (key[2] == "ТБ")
+            return None
+        lines = []
+        for d in tr["dec"]:
+            y = ok(d["key"])
+            if y is None:
+                continue
+            dec_log_add(self.db, d, y)
+            dec_roi_add(self.db, d.get("rule", "p"), d, y)
+            alt = d.get("alt")
+            if alt and ok(alt["key"]) is not None:
+                dec_roi_add(self.db, alt.get("rule", "ev"), alt, ok(alt["key"]))
+            lines.append(f"Решение было: {dec_head(d)} → {'✅ зашло' if y else '❌ не зашло'}")
+        if not lines:
+            return
+        good = all("✅" in x for x in lines)
+        text = (f"{'✅' if good else '❌'} 🎮 ИТОГ · {m['t1']} – {m['t2']} {g1}:{g2}\n" + "\n".join(lines))
+        emit(text)
+        self.tg.send(text, route="cyber")
+
+    def report(self):
+        n = self.db.execute("SELECT COUNT(*) FROM cy_match").fetchone()[0]
+        st, mu = self.ratings()
+        ready = sum(1 for v in st.values() if v[0] >= CY_MIN)
+        return (f"🎮 Киберфутбол: матчей в базе {n}, игроков {len(st)}, из них с {CY_MIN}+ матчами — {ready}; "
+                f"в среднем {mu * 10:.2f} гола на игрока за 10 мин")
+
+
 PERSIST = {   # что помнить между перезапусками: обещанные прогнозы и всё, что нужно для их итога
     "fb": ("track", "ah_sent", "ht_score", "fc_sent", "alerts", "last", "goal_ts"),
     "tt": ("track",),
     "other": ("track", "ah_sent", "snaps", "p_open", "tn_bo5", "reg", "anchor", "gone", "last"),
+    "cyber": ("last", "sent", "track", "opens"),
 }
 
 
@@ -5015,11 +5272,15 @@ def run():
     on = set(cfg.get("sports") or ("fb", "tt", "hockey", "tennis"))
     fb_on = "fb" in on
     tt = TTScanner(db_open("tt"), tg) if TT_ON and "tt" in on else None
+    if "cyber" not in (cfg.get("sports_offered") or []):
+        on.add("cyber")          # киберфутбол появился позже — включён, пока его не выключат в setup
     others = [SportScanner(k, db_open(k), tg) for k, v in SPORTS_ON.items() if v and k in on]
+    cy = CyberScanner(db_open("cyber"), tg) if "cyber" in on else None
+    CY_REF[:] = [cy] if cy else []
     print("Включено: " + ", ".join(ROUTE_NAMES[r] for r in SPORT_ROUTES if r in on))
     OTHERS[:] = others
     persist = ([(sc, "fb", PERSIST["fb"])] if fb_on else []) + ([(tt, "tt", PERSIST["tt"])] if tt else []) \
-        + [(o, o.sport, PERSIST["other"]) for o in others]
+        + [(o, o.sport, PERSIST["other"]) for o in others] + ([(cy, "cyber", PERSIST["cyber"])] if cy else [])
     restored = {name: state_load(obj, name, attrs) for obj, name, attrs in persist}
     if any(restored.values()):
         print("Продолжаю следить после перезапуска: " +
@@ -5069,18 +5330,23 @@ def run():
                     o.process(line)
                 except Exception as e:
                     LOG.append(f"{datetime.now():%H:%M} ⚠️ {o.icon}: {e!r} @ {err_where(e)}"[:160])
+            if cy:
+                try:
+                    cy.process(line)
+                except Exception as e:
+                    LOG.append(f"{datetime.now():%H:%M} ⚠️ 🎮: {e!r} @ {err_where(e)}"[:160])
             fails = 0
             if time.time() - last_save > STATE_EVERY:
                 last_save = time.time()
                 save_all()
             try:
                 daily_send(cfg, tg, ([("fb", sc.db)] if fb_on else []) + ([("tt", tt.db)] if tt else [])
-                           + [(o.sport, o.db) for o in others])
+                           + [(o.sport, o.db) for o in others] + ([("cyber", cy.db)] if cy else []))
             except Exception as e:
                 LOG.append(f"{datetime.now():%H:%M} ⚠️ сводка: {e!r}"[:90])
             if time.time() - last_clean > 86400:
                 last_clean = time.time()
-                for d_ in [sc.db] + ([tt.db] if tt else []) + [o.db for o in others]:
+                for d_ in [sc.db] + ([tt.db] if tt else []) + [o.db for o in others] + ([cy.db] if cy else []):
                     try:
                         d_.execute("DELETE FROM ticks WHERE ts < ?", (time.time() - KEEP_DAYS * 86400,))
                         d_.commit()
@@ -5267,11 +5533,12 @@ def setup():
         else:
             print(f"{C['y']}Это не похоже на токен бота (вид 123456:ABC...). Не сохраняю.{C['x']}")
     cur = cfg.get("sports") or list(SPORT_ROUTES)
-    names = {"fb": "футбол", "tt": "тт", "hockey": "хоккей", "tennis": "теннис"}
-    v = input(f"Какие виды спорта сканировать: футбол, тт, хоккей, теннис (через пробел; сейчас: "
+    names = {"fb": "футбол", "tt": "тт", "hockey": "хоккей", "tennis": "теннис", "cyber": "кибер"}
+    cfg["sports_offered"] = list(SPORT_ROUTES)
+    v = input(f"Какие виды спорта сканировать: футбол, тт, хоккей, теннис, кибер (через пробел; сейчас: "
               f"{' '.join(names[r] for r in cur)}): ").strip().lower().replace(",", " ")
     if v:
-        back = {n: r for r, n in names.items()} | {"настольный": "tt", "футбол": "fb"}
+        back = {n: r for r, n in names.items()} | {"настольный": "tt", "футбол": "fb", "киберфутбол": "cyber"}
         sel = [back[w] for w in v.split() if w in back]
         if sel:
             cfg["sports"] = sel
