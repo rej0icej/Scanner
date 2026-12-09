@@ -275,10 +275,18 @@ def result_html(text):
     return "\n".join(out)
 
 
+ERRJ = {}      # журнал ошибок для автопилота: «вид ошибки» -> [сколько раз, последний текст, первый раз, последний раз]
+
+
 class _Log(deque):
     """Последние события для табло; на сервере (без табло) предупреждения ⚠️ ещё и печатаются в журнал."""
     def append(self, x):
         super().append(x)
+        if "⚠️" in str(x):
+            sig = re.sub(r"\d+", "#", str(x)[6:])[:70]
+            e = ERRJ.setdefault(sig, [0, "", time.time(), 0])
+            e[0] += 1
+            e[1], e[3] = str(x), time.time()
         if not globals().get("BOARD", True) and "⚠️" in str(x):
             print(x, flush=True)
 
@@ -2096,7 +2104,7 @@ class TTLearn:
         self.db = db
         db.execute("""CREATE TABLE IF NOT EXISTS tt_pred(ts REAL, id INT, stage INT, kind TEXT, risky INT,
                       pm REAL, pk REAL, pf REAL, y REAL, PRIMARY KEY(id, stage, kind))""")
-        for col in ("c1", "c2", "line", "c3", "c4", "c5", "c6", "c7"):
+        for col in ("c1", "c2", "line", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"):
             try:
                 db.execute(f"ALTER TABLE tt_pred ADD COLUMN {col} REAL DEFAULT 0")
             except sqlite3.Error:
@@ -2156,8 +2164,9 @@ class TTLearn:
         c6 = max(-1.0, min(1.0, (a0 - b0) / 11)) if t.get("started") else 0.0     # счёт идущего сета
         d1, d2 = t.get("cdef") or (0, 0)        # самое большое отставание каждого в идущем сете
         c7 = 1.0 if d1 >= 4 and a0 >= b0 else -1.0 if d2 >= 4 and b0 >= a0 else 0.0   # камбэк по ходу сета
+        l8, l9, l10 = t.get("lad3") or (0.0, 0.0, 0.0)   # лесенки: лиги, игроков, очных (поправка за 1-го)
         if not done:
-            return 0.0, 0.0, 0.0, 0.0, 0.0, c6, c7
+            return 0.0, 0.0, 0.0, 0.0, 0.0, c6, c7, l8, l9, l10
         a, b = done[-1]
         w = [1 if x > y else -1 for x, y in done]
         run = 0
@@ -2166,17 +2175,19 @@ class TTLearn:
                 break
             run += v
         return (max(-1.0, min(1.0, (a - b) / 11)), 1.0 if min(a, b) >= 10 else 0.0,
-                max(-1.0, min(1.0, sum(w) / 3)), float(w[-1]), max(-1.0, min(1.0, run / 3)), c6, c7)
+                max(-1.0, min(1.0, sum(w) / 3)), float(w[-1]), max(-1.0, min(1.0, run / 3)), c6, c7, l8, l9, l10)
 
     @staticmethod
-    def feats(pm, pk, c1=0.0, c2=0.0, c3=0.0, c4=0.0, c5=0.0, c6=0.0, c7=0.0):
+    def feats(pm, pk, c1=0.0, c2=0.0, c3=0.0, c4=0.0, c5=0.0, c6=0.0, c7=0.0, c8=0.0, c9=0.0, c10=0.0):
         lk = logit(pk if pk is not None else pm)
-        return [1.0, logit(pm), lk, c1 or 0.0, (c2 or 0.0) * lk, c3 or 0.0, c4 or 0.0, c5 or 0.0, c6 or 0.0, c7 or 0.0]
+        sc = lambda v: max(-1.0, min(1.0, (v or 0.0) * 5))        # поправки лесенок ±0.2 → ±1
+        return [1.0, logit(pm), lk, c1 or 0.0, (c2 or 0.0) * lk, c3 or 0.0, c4 or 0.0, c5 or 0.0, c6 or 0.0, c7 or 0.0,
+                sc(c8), sc(c9), sc(c10)]
 
     def log(self, t, stage, kind, pm, pk, pf):
-        c = self.ctx(t) if kind in ("set", "next") else (0.0,) * 7
-        self.db.execute("INSERT OR IGNORE INTO tt_pred(ts, id, stage, kind, risky, pm, pk, pf, y, c1, c2, c3, c4, c5, c6, c7) "
-                        "VALUES(?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?)",
+        c = self.ctx(t) if kind in ("set", "next") else (0.0,) * 10
+        self.db.execute("INSERT OR IGNORE INTO tt_pred(ts, id, stage, kind, risky, pm, pk, pf, y, c1, c2, c3, c4, c5, c6, c7, "
+                        "c8, c9, c10) VALUES(?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?)",
                         (time.time(), t["id"], stage, kind, int(bool(t.get("risky"))), pm, pk, pf, *c))
 
     def resolve(self, mid, kind, y, stage=None):
@@ -2203,13 +2214,13 @@ class TTLearn:
         except Exception as e:
             LOG.append(f"⚠️ подбор веса: {e}")
         for kind in ("set", "next", "match", "tover"):
-            rows = self.db.execute("SELECT pm, pk, y, c1, c2, c3, c4, c5, c6, c7 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
+            rows = self.db.execute("SELECT pm, pk, y, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
                                    "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
             self.n[kind] = len(rows)
             if len(rows) < LEARN_MIN:
                 self.w.pop(kind, None)
                 continue
-            prior = [0.0, BLEND, 1 - BLEND] + [0.0] * 7
+            prior = [0.0, BLEND, 1 - BLEND] + [0.0] * 10
             w = list(self.w.get(kind, prior))
             if len(w) != len(prior):
                 w = list(prior)
@@ -2280,6 +2291,8 @@ class TTLearn:
             self.fit()
 
     def combine(self, kind, pm, pk, ctx=(0.0, 0.0)):
+        if AUTO.get("market_only") and pk is not None and kind in ("set", "next"):
+            return pk                       # страховка автопилота: свой расчёт сейчас хуже рынка
         w = self.w.get(kind)
         if not w:
             return pm if pk is None else BLEND * pm + (1 - BLEND) * pk
@@ -2296,7 +2309,7 @@ class TTLearn:
         out = []
         for kind, title in (("set", "Следующий сет"), ("next", "Следующий сет по ходу идущего (для себя)"),
                             ("match", "Матч"), ("tover", "Тотал очков (больше/меньше линии)")):
-            rows = self.db.execute("SELECT pm, pk, pf, y, c1, c2, c3, c4, c5, c6, c7 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
+            rows = self.db.execute("SELECT pm, pk, pf, y, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
                                    "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
             cx = [tuple(c or 0.0 for c in r[4:]) for r in rows]
             rows = [r[:4] for r in rows]
@@ -2533,7 +2546,19 @@ class TTScanner:
                 self.send(t, "КАМБЭК", f"{t['t2']} проиграл сет {lb}:{la}, а сейчас ведёт {b}:{a}",
                           (t["id"], "cb", t["cur_no"]))
 
+    def lad3(self, t):
+        """Поправки лесенок (за 1-го игрока) — признаки для самообучения: оно само решит, сколько им верить."""
+        try:
+            self.hist.parts = {}
+            self.hist.adjust(t, t["risky"])
+            self.hist.player_ladder(t)
+            pp = self.hist.parts
+            return pp.get("лига", 0.0), pp.get("игроки", 0.0), pp.get("очные", 0.0)
+        except Exception:
+            return 0.0, 0.0, 0.0
+
     def probs(self, t):
+        t["lad3"] = self.lad3(t)
         """Шансы взять текущий сет и матч: модель по очкам + кэфы Фонбета (если есть) пополам."""
         if t["id"] not in self.p0 and t.get("p1_open"):
             self.p0[t["id"]] = self.market_p(t)
@@ -4046,6 +4071,123 @@ def pick_best(text, dbs):
         out.append("Итог: всё ⚫ РИСК — ставить нечего.")
     out.append("Кэфы в live меняются за секунды — сверьте с Фонбетом перед ставкой. «сброс» — начать сравнение заново.")
     return "\n".join(out)
+
+
+# ---------------- АВТОПИЛОТ (настольный теннис) ----------------
+AUTO = {"coin": None, "market_only": False, "notes": [], "ts": 0, "rep_ts": 0, "feed_resets": 0}
+AUTO_EVERY, AUTO_REPORT = 3600, 6 * 3600
+
+
+def auto_tune(tt):
+    """Раз в час: сам проверяет свои прогнозы и подстраивает параметры — только по фактам из своей базы.
+    1) порог «монетки»: с какого шанса ставки на сет на деле приносят больше (ROI с учётом погрешности);
+    2) страховка: если после обучения прогноз точнее рынка не стал, а хуже — опирается на рынок;
+    3) что из лесенок помогает, а что нет (веса самообучения)."""
+    global COIN
+    db, notes = tt.db, []
+    try:
+        rows = db.execute("SELECT p, odd, ok FROM dec_log WHERE odd IS NOT NULL AND label LIKE '%сет%' "
+                          "AND label NOT LIKE '%тотал%' ORDER BY ts DESC LIMIT 3000").fetchall()
+    except sqlite3.Error:
+        rows = []
+    best = (0.53, None)
+    for c in (0.53, 0.55, 0.57, 0.60, 0.63):
+        xs = [(o - 1) if ok else -1.0 for p_, o, ok in rows if p_ >= c]
+        if len(xs) < 150:
+            continue
+        m = sum(xs) / len(xs)
+        se = (max(0.0, sum(x * x for x in xs) / len(xs) - m * m) / len(xs)) ** 0.5
+        if best[1] is None or m - se > best[1][0] - best[1][1]:
+            best = (c, (m, se, len(xs)))
+    if best[0] != COIN:
+        notes.append(f"порог шанса для ставок на сет: {COIN:.0%} → {best[0]:.0%}"
+                     + (f" (там ROI {best[1][0]:+.0%} на {best[1][2]} ст.)" if best[1] else " (данных мало — по умолчанию)"))
+        COIN = best[0]
+    AUTO["coin"] = best
+    # страховка: итог против рынка на последних 600 проверенных прогнозах сета
+    try:
+        r = db.execute("SELECT pk, pf, y FROM tt_pred WHERE kind IN ('set','next') AND y IS NOT NULL AND pk IS NOT NULL "
+                       "AND pf IS NOT NULL ORDER BY ts DESC LIMIT 600").fetchall()
+    except sqlite3.Error:
+        r = []
+    if len(r) >= 300:
+        bk = sum((pk - y) ** 2 for pk, _, y in r) / len(r)
+        bf = sum((pf - y) ** 2 for _, pf, y in r) / len(r)
+        mo = bf > bk + 0.004
+        if mo != AUTO["market_only"]:
+            notes.append("❗ прогноз стал хуже рынка — опираюсь на рынок, пока обучение не догонит" if mo
+                         else "✅ прогноз снова не хуже рынка — свой расчёт включён обратно")
+        AUTO["market_only"] = mo
+        AUTO["brier"] = (bk, bf, len(r))
+    AUTO["ts"] = time.time()
+    if notes:
+        AUTO["notes"] = (AUTO["notes"] + [f"{datetime.now():%d.%m %H:%M} {x}" for x in notes])[-10:]
+    return notes
+
+
+def auto_report(tt):
+    """Самопроверка: данные, ошибки, точность, калибровка, что помогает, что сам поменял."""
+    db, out = tt.db, ["🛠 АВТОПИЛОТ 🏓 · самопроверка"]
+    day = time.time() - 86400
+    try:
+        n24 = db.execute("SELECT COUNT(*), COALESCE(SUM((pf >= 0.5) = (y = 1)), 0) FROM tt_pred WHERE kind IN ('set','next') "
+                         "AND y IS NOT NULL AND ts >= ?", (day,)).fetchone()
+        out.append(f"Данные: матчей в базе {tt.hist.n}; проверено прогнозов на сет за сутки {n24[0]}"
+                   + (f", угадано {n24[1] / n24[0]:.0%}" if n24[0] else ""))
+    except sqlite3.Error:
+        pass
+    errs = sorted(((v[0], v[1]) for v in ERRJ.values() if v[3] >= day), reverse=True)[:3]
+    out.append("Ошибки за сутки: " + ("нет ✅" if not errs else " · ".join(f"{n}× {m[6:80]}" for n, m in errs)))
+    b = AUTO.get("brier")
+    if b:
+        out.append(f"Точность (ошибка, меньше — лучше): рынок {b[0]:.3f} · наш итог {b[1]:.3f} на {b[2]} прогнозах → "
+                   + ("опираюсь на рынок ❗" if AUTO["market_only"] else "наш расчёт не хуже рынка ✅" if b[1] <= b[0] + 0.001
+                      else "чуть хуже рынка, слежу"))
+    try:
+        rows = db.execute("SELECT pf, y FROM tt_pred WHERE kind IN ('set','next') AND y IS NOT NULL AND pf IS NOT NULL "
+                          "ORDER BY ts DESC LIMIT 1500").fetchall()
+        cal = []
+        for lo, hi in ((0.53, 0.6), (0.6, 0.7), (0.7, 1.01)):
+            bk = [((pf >= 0.5) == (y == 1), max(pf, 1 - pf)) for pf, y in rows if lo <= max(pf, 1 - pf) < hi]
+            if len(bk) >= 30:
+                act = sum(x for x, _ in bk) / len(bk)
+                exp = sum(p_ for _, p_ in bk) / len(bk)
+                cal.append(f"{lo:.0%}–{min(hi, 1):.0%}: обещал {exp:.0%}, сбылось {act:.0%}"
+                           + (" ❗ самоуверен" if act < exp - 0.05 else ""))
+        if cal:
+            out.append("Калибровка: " + " · ".join(cal))
+    except sqlite3.Error:
+        pass
+    w = tt.learn.w.get("set") or tt.learn.w.get("next")
+    if w and len(w) >= 13:
+        say = lambda v: "помогает" if v > 0.08 else "мешает (вес отрицательный)" if v < -0.08 else "не влияет"
+        out.append(f"Что помогает (веса самообучения): своя модель {w[1]:+.2f} · рынок {w[2]:+.2f} · "
+                   f"лесенка лиги {say(w[10])} ({w[10]:+.2f}) · лесенки игроков {say(w[11])} ({w[11]:+.2f}) · "
+                   f"очные {say(w[12])} ({w[12]:+.2f})")
+    c = AUTO.get("coin")
+    if c:
+        out.append(f"Порог шанса для ставок на сет: {COIN:.0%}"
+                   + (f" (ROI {c[1][0]:+.0%} ± {c[1][1]:.0%} на {c[1][2]} ст.)" if c[1] else " (данных мало)"))
+    ms = mkt_stats(db)
+    sets = [(k, v) for k, v in sorted(ms.items()) if k.startswith("сет ")]
+    if sets:
+        out.append("Сеты: " + " · ".join(f"{k[4:]}-й {v[0]} ст. ROI {v[2]:+.0%}" for k, v in sets))
+    if AUTO["feed_resets"]:
+        out.append(f"Связь с Фонбетом восстанавливал сам: {AUTO['feed_resets']} раз")
+    out.append("Сам поменял: " + ("; ".join(AUTO["notes"][-4:]) if AUTO["notes"] else "пока ничего — всё в норме"))
+    return "\n".join(out)
+
+
+def auto_step(tt, tg):
+    """Вызывается из главного цикла: раз в час подстройка, раз в 6 часов — отчёт в чат настольного тенниса."""
+    if not tt or time.time() - AUTO["ts"] < AUTO_EVERY:
+        return
+    notes = auto_tune(tt)
+    if notes:
+        tg.send("🛠 АВТОПИЛОТ 🏓: " + "; ".join(notes), route="tt")
+    if time.time() - AUTO["rep_ts"] >= AUTO_REPORT:
+        AUTO["rep_ts"] = time.time()
+        tg.send(auto_report(tt), route="tt")
 
 
 def daily_send(cfg, tg, scanners):
@@ -5935,6 +6077,11 @@ def bot_answer(text, sc, tt):
         return ans
     if q in ("лесенки", "лесенка", "ladders", "ladder"):
         return (tt.hist.ladder_report() + "\n\n" + lad_report(tt.db)) if getattr(tt, "hist", None) else "Настольный теннис выключен."
+    if q in ("автопилот", "autopilot", "самопроверка"):
+        if not tt:
+            return "Настольный теннис выключен."
+        auto_tune(tt)
+        return auto_report(tt)
     if q in ("сеты", "по сетам", "номер сета", "setno"):
         return setno_report(tt.db if tt else None)
     if q in ("сравнение", "сравни", "compare", "спорт"):
@@ -6348,6 +6495,10 @@ def run():
                 last_save = time.time()
                 save_all()
             try:
+                auto_step(tt, tg)
+            except Exception as e:
+                LOG.append(f"{datetime.now():%H:%M} ⚠️ автопилот: {e!r} @ {err_where(e)}"[:160])
+            try:
                 daily_send(cfg, tg, ([("fb", sc.db)] if fb_on else []) + ([("tt", tt.db)] if tt else [])
                            + [(o.sport, o.db) for o in others] + ([("cyber", cy.db)] if cy else []))
             except Exception as e:
@@ -6379,6 +6530,12 @@ def run():
             LOG.append(f"{datetime.now():%H:%M} ⚠️ Фонбет: {str(e)[:60]}")
             if fails == 6:
                 tg.send(f"⚠️ Сканер: Фонбет не отвечает ({e})")
+            if fails % 6 == 0:                    # автопилот: пересоздаём подключение (новый адрес линии)
+                try:
+                    feed = Feed()
+                    AUTO["feed_resets"] += 1
+                except Exception:
+                    pass
             time.sleep(wait)
             continue
         if INTERVAL > 0:
@@ -6782,6 +6939,16 @@ def learn_report():
     print("📚 Самообучение — настольный теннис\n" + L.stats())
 
 
+def autopilot_cli():
+    class _T:
+        pass
+    t = _T()
+    t.db = db_open("tt")
+    t.hist, t.learn = SetHistory(t.db), TTLearn(t.db)
+    auto_tune(t)
+    print(auto_report(t))
+
+
 def setno_report(db=None):
     """Какой по счёту сет (1-й…7-й) сканер угадывает чаще: прогнозы и решения по номеру сета."""
     db = db or db_open("tt")
@@ -7049,7 +7216,7 @@ if __name__ == "__main__":
         BOARD = False
         C = {k: "" for k in C}
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "setno": lambda: print(setno_report()), "tg": tg_check, "compare": lambda: print(compare_report()), "ladders": lambda: print(SetHistory(db_open("tt")).ladder_report() + "\n\n" + lad_report(db_open("tt"))),
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "setno": lambda: print(setno_report()), "autopilot": autopilot_cli, "tg": tg_check, "compare": lambda: print(compare_report()), "ladders": lambda: print(SetHistory(db_open("tt")).ladder_report() + "\n\n" + lad_report(db_open("tt"))),
          "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check, "api": api_check, "daily": daily_cmd}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
