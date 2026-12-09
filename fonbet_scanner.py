@@ -4482,6 +4482,9 @@ class Scanner:
         self.tg.send((dec_head(dec) + "\n" if dec else "") +
                      f"🔮 ⚽ ПРОГНОЗ · {minute}'\n{head}\n{m['league']}\n{title}\n" + "\n".join(lines), route="fb")
         tr = self.track.setdefault(mid, {})
+        tr.setdefault("t0", time.time())
+        if stage == 1:
+            tr["st1"] = True
         if dec:
             tr.setdefault("dec", []).append(dec)
         if dz and dz.get("pick"):
@@ -4500,8 +4503,15 @@ class Scanner:
         mid = m["id"]
         tr = self.track.pop(mid, None)
         ht = self.ht_score.pop(mid, None)
-        if not tr or (m.get("minute") or 0) < 85:
-            return          # матч не доигран при нас — итог не считаем
+        if not tr:
+            return
+        minute = m.get("minute") or 0
+        age = time.time() - tr.get("t0", time.time())
+        # доигран: последняя увиденная минута 85+, или с прогноза прошло столько, сколько длится остаток матча
+        if minute < 85 and not (minute >= 60 and age >= 30 * 60) and age < (110 if tr.get("st1") else 50) * 60:
+            LOG.append(f"{datetime.now():%H:%M} ⚠️ ⚽ итог не отправлен: {m['t1']} – {m['t2']}, "
+                       f"последняя минута {minute}, прогноз был {age / 60:.0f} мин назад")
+            return
         f1, f2 = m["s1"], m["s2"]
         names = (m["t1"], "ничья", m["t2"])
         lines = [f"🏁 ⚽ ИТОГ МАТЧА · {m['t1']} {f1}:{f2} {m['t2']}"]
