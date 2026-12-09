@@ -66,11 +66,14 @@ TT_ODDS = (1.30, 4.00)
 TT_MIN_POINTS = 18       # не считать value, пока в матче сыграно меньше очков
 TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель
 TT_RUN = 5               # СЕРИЯ: столько очков подряд
-TT_TG_KINDS = {"VALUE", "ПЕРЕЛОМ", "ХОД СЕТОВ", "ПРОГНОЗ"}   # что слать в Telegram; СЕРИЯ и КАМБЭК — только на табло и в базу (это не ставки)
+TT_TG_KINDS = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ПРОГНОЗ"}   # ПЕРЕЛОМ (по факту) — только на табло   # что слать в Telegram; СЕРИЯ и КАМБЭК — только на табло и в базу (это не ставки)
 TT_PRE_WINDOW = 1800     # прогноз до начала: матчи, которые начнутся в ближайшие 30 мин
 TT_PRE_SEND = 600        # слать ПРОГНОЗ в Telegram за 10 мин до начала (только если расходимся с рынком)
 TT_PRE_EDGE = 0.08       # ...на 8 п.п. и больше по шансу на матч
 TT_ELO_K, TT_ELO_MIN, TT_ELO_W = 12, 30, 60   # рейтинг игроков по своей базе: шаг, мин. сетов, «вес»
+TT_CB_K = 8              # камбэки: «вес» модели против статистики (в ожидаемых победах)
+TT_CB_EARLY = 0.08       # ВОЗМОЖЕН ПЕРЕЛОМ: статистика поднимает шанс отстающего на 8 п.п. и больше
+TT_CB_MAX_PTS = 7        # ...и в сете ещё не больше 7 очков у лидера (заранее, а не в концовке)
 TT_HIST_K = 40           # ход сетов: «вес» модели против статистики базы (больше = осторожнее)
 TT_HIST_MIN = 25         # учитывать закономерность, только если в базе столько похожих случаев
 TT_HIST_MAX_ADJ = 0.15   # ход сетов меняет шанс на сет не больше чем на 15 п.п.
@@ -306,6 +309,8 @@ def db_open():
         sot1 INT, sot2 INT, sh1 INT, sh2 INT, c1 INT, c2 INT, bc1 INT, bc2 INT);
     CREATE TABLE IF NOT EXISTS tt_hist(id INTEGER PRIMARY KEY, ts REAL, league TEXT, risky INT,
         t1 TEXT, t2 TEXT, seq TEXT, sets TEXT);
+    CREATE TABLE IF NOT EXISTS tt_cb(ts REAL, id INT, setno INT, risky INT, player TEXT, opp TEXT,
+        minp REAL, won INT);
     CREATE TABLE IF NOT EXISTS bets(ts REAL, id INT, match TEXT, market TEXT, sel TEXT, line TEXT,
         odd REAL, p REAL, ev REAL, stake REAL, minute INT, s1 INT, s2 INT,
         close_odd REAL, fs1 INT, fs2 INT, result TEXT, pnl REAL, UNIQUE(id, market, sel, line));
@@ -813,6 +818,46 @@ class SetHistory:
         self.elo, self.nsets = {}, {}
         for risky, t1, t2, seq in db.execute("SELECT risky, t1, t2, seq FROM tt_hist ORDER BY ts"):
             self._count(bool(risky), t1, t2, seq)
+        self.cb_glob, self.cb_pl, self.cb_blown = {}, {}, {}
+        for risky, player, opp, minp, won in db.execute("SELECT risky, player, opp, minp, won FROM tt_cb"):
+            self._cb(bool(risky), player, opp, minp, won)
+
+    def _cb(self, risky, player, opp, minp, won):
+        """Сет, где игрок был аутсайдером (шанс < 40%): отыгрался ли — против ожидаемого моделью."""
+        if minp >= 0.4:
+            return
+        for d, k in ((self.cb_glob, risky), (self.cb_pl, player), (self.cb_blown, opp)):
+            c = d.setdefault(k, [0, 0.0, 0])
+            c[0] += won
+            c[1] += minp
+            c[2] += 1
+
+    def add_set(self, t, setno, low, won1):
+        if low[2] > 4:
+            return               # видели сет не с начала — минимум шанса неточный
+        for player, opp, minp, won in ((t["t1"], t["t2"], low[0], won1), (t["t2"], t["t1"], low[1], not won1)):
+            self.db.execute("INSERT INTO tt_cb VALUES(?,?,?,?,?,?,?,?)", (time.time(), t["id"], setno,
+                            int(t.get("risky", False)), player, opp, round(minp, 4), int(won)))
+            self._cb(bool(t.get("risky", False)), player, opp, minp, int(won))
+
+    def cb_factor(self, risky, trailing, leader):
+        """Во сколько раз отстающий отыгрывается чаще (>1) или реже (<1), чем ждёт модель."""
+        f, why, rg = 1.0, [], 1.0
+        for d, k, text in ((self.cb_glob, risky, "в этих лигах отстающие отыгрывают сет"),
+                           (self.cb_pl, trailing, f"{trailing} отыгрывает проигрышный сет"),
+                           (self.cb_blown, leader, f"{leader} упускает выигрышный сет")):
+            c = d.get(k)
+            if not c or c[2] < 5:
+                continue
+            r = (c[0] + TT_CB_K) / (c[1] + TT_CB_K)
+            if d is self.cb_glob:
+                rg = r
+                f *= r
+            else:
+                f *= r / rg          # игрок — относительно лиги (лигу уже учли)
+            if abs(r - 1) >= 0.1:
+                why.append(f"{text}: {c[0]} раз из {c[2]} (модель ждала {c[1]:.0f}) → ×{r:.2f}")
+        return max(0.6, min(1.8, f)), why
 
     def _elo(self, t1, t2, seq):
         for c in seq:
@@ -1021,7 +1066,8 @@ def tt_prob_line(t):
             tot += f" (Фонбет: ТБ {t['tover']} / ТМ {t['tunder']} → рынок ТБ {pct(T['mkt'])})"
     return (f"Шанс взять {t['cur_no']}-й сет: {t['t1']} {pct(pr['set'])} · {t['t2']} {pct(1 - pr['set'])}{fut}\n"
             f"Шанс выиграть матч: {t['t1']} {pct(pr['match'])} · {t['t2']} {pct(1 - pr['match'])}{note}"
-            + (f"\nВероятный счёт: {top}" if top else "") + tot + hist)
+            + (f"\nВероятный счёт: {top}" if top else "") + tot + hist
+            + "".join("\n• " + w for w in (pr.get("cbwhy") or [])))
 
 
 def tt_fc_line(t):
@@ -1154,12 +1200,15 @@ class TTScanner:
         so = t["sets_odds"].get(t["cur_no"])
         if so:
             cur = BLEND * cur + (1 - BLEND) * (1 / so[0]) / (1 / so[0] + 1 / so[1])
+        raw = cur
+        cur, cbwhy = self.cb_adjust(t, cur)
         fut, scores = self.future(t, p, cur)
         match = sum(v for k, v in scores.items() if k.startswith("3"))
         if t["p1"] and t["p2"]:
             match = BLEND * match + (1 - BLEND) * (1 / t["p1"]) / (1 / t["p1"] + 1 / t["p2"])
         tot = self.totals(t, p)
-        return {"set": cur, "match": match, "point": p, "known": t["id"] in self.p0, "adj": adj, "why": why,
+        return {"set": cur, "set_raw": raw, "cbwhy": cbwhy, "match": match, "point": p,
+                "known": t["id"] in self.p0, "adj": adj, "why": why,
                 "future": fut, "scores": scores, "total": tot}
 
     def future(self, t, p, cur):
@@ -1250,20 +1299,43 @@ class TTScanner:
         adj, why, dp = self.adj[key]
         return adj, why, min(0.95, max(0.05, p + dp))
 
+    def cb_adjust(self, t, cur):
+        """Шанс отстающего в сете с поправкой на то, как часто ИМЕННО ЭТИ игроки отыгрываются (по базе)."""
+        if 0.5 - 1e-9 <= cur <= 0.5 + 1e-9:
+            return cur, []
+        trail1 = cur < 0.5
+        q = cur if trail1 else 1 - cur
+        trailing, leader = (t["t1"], t["t2"]) if trail1 else (t["t2"], t["t1"])
+        f, why = self.hist.cb_factor(t["risky"], trailing, leader)
+        q2 = min(0.5, q * f) if f >= 1 else q * f
+        return (q2 if trail1 else 1 - q2), why
+
     def swing(self, t):
-        """ПЕРЕЛОМ: игрок был аутсайдером сета (<= 40%), а стал фаворитом (>= 65%)."""
+        """ВОЗМОЖЕН ПЕРЕЛОМ — заранее: отстающий по статистике отыгрывается чаще, чем думает рынок.
+        ПЕРЕЛОМ — по факту (только на табло): был аутсайдером сета, стал фаворитом."""
         pr = t.get("pr")
         if not pr:
             return
         key = (t["id"], t["cur_no"])
-        low = self.lows.setdefault(key, [pr["set"], 1 - pr["set"]])
+        raw = pr.get("set_raw", pr["set"])
+        low = self.lows.setdefault(key, [raw, 1 - raw, sum(t["cur"])])
+        if max(t["cur"]) <= TT_CB_MAX_PTS:
+            for i, (q_raw, q_adj, name) in enumerate(((raw, pr["set"], t["t1"]), (1 - raw, 1 - pr["set"], t["t2"]))):
+                if q_raw <= 0.40 and q_adj - q_raw >= TT_CB_EARLY:
+                    so = t["sets_odds"].get(t["cur_no"])
+                    odd = f"\nКэф на {name} в этом сете: {so[i]}" if so else ""
+                    self.send(t, "ВОЗМОЖЕН ПЕРЕЛОМ", f"{name} отстаёт: шанс по модели и рынку {pct(q_raw)}, "
+                              f"но по базе такие сеты отыгрываются чаще → {pct(q_adj)}{odd}\n• "
+                              + "\n• ".join(pr.get("cbwhy") or []), (t["id"], "cb-early", t["cur_no"], i))
         for i, (now_p, name) in enumerate(((pr["set"], t["t1"]), (1 - pr["set"], t["t2"]))):
-            if now_p >= TT_SWING_TO and low[i] <= TT_SWING_FROM:
+            if now_p >= TT_SWING_TO and min(low[i], pr["set"] if i == 0 else 1 - pr["set"]) <= TT_SWING_FROM \
+                    and max(t["cur"]) <= 9:
                 self.send(t, "ПЕРЕЛОМ", f"{name}: шанс взять сет был {pct(low[i])}, теперь {pct(now_p)}",
                           (t["id"], "swing", t["cur_no"], i))
-            low[i] = min(low[i], now_p)
-        if len(self.lows) > 2000:
-            self.lows.clear()
+        low[0], low[1] = min(low[0], raw), min(low[1], 1 - raw)
+        if len(self.lows) > 3000:
+            for k in list(self.lows)[:1000]:
+                self.lows.pop(k, None)
 
     def market_p(self, t):
         """Сила игрока по кэфам до начала матча."""
@@ -1357,7 +1429,8 @@ class TTScanner:
         if t["p1"] and t["p2"]:
             cands.append(("ТТ Матч", "", t["p1"], t["p2"], mdl["match"]))
         if t["cur_no"] in t["sets_odds"] and max(t["cur"]) <= 8:     # в концовке сета кэфы скачут — не лезем
-            cands.append((f"ТТ Сет{t['cur_no']}", str(t["cur_no"]), *t["sets_odds"][t["cur_no"]], mdl["cur"]))
+            cur_adj = self.cb_adjust(t, mdl["cur"])[0]       # с поправкой на камбэки этих игроков
+            cands.append((f"ТТ Сет{t['cur_no']}", str(t["cur_no"]), *t["sets_odds"][t["cur_no"]], cur_adj))
         nxt = t["cur_no"] + 1
         if nxt in t["sets_odds"] and max(t["s1"], t["s2"]) < 2:
             cands.append((f"ТТ Сет{nxt}", str(nxt), *t["sets_odds"][nxt], mdl["next"]))
@@ -1433,6 +1506,8 @@ class TTScanner:
 
     def settle_sets(self, t, prev):
         for i, (a, b) in enumerate(t["done"], start=1):
+            if i > len(prev["done"]) and (t["id"], i) in self.lows:
+                self.hist.add_set(t, i, self.lows.pop((t["id"], i)), a > b)
             if i > len(prev["done"]):
                 self._settle(t, f"ТТ Сет{i}", a > b)
         if t["fin"] and not prev["fin"]:
@@ -2065,6 +2140,15 @@ def sets_report():
             b = h.base.get((risky, len(pre)), [0, 1])
             pn = pattern_name(pre)
             print(f"  {pre:<5} {pn:<13} A {a / n * 100:4.0f}%  из {n:<5} [{b[0] / b[1] * 100:.0f}%]")
+    for risky, title in ((True, "договорные лиги"), (False, "остальные лиги")):
+        c = h.cb_glob.get(risky)
+        if c:
+            print(f"\nКамбэки в сете ({title}): отстающий отыгрался {c[0]} раз из {c[2]}, модель ждала {c[1]:.0f}")
+    top = sorted(((k, v) for k, v in h.cb_pl.items() if v[2] >= 8), key=lambda kv: -(kv[1][0] - kv[1][1]))
+    if top:
+        print("Чаще всех отыгрываются (раз / ждали):")
+        for k, v in top[:5]:
+            print(f"  {k}: {v[0]} / {v[1]:.1f} из {v[2]} сетов")
     print("\nЕсли % у хода сетов почти равен «обычно», закономерности нет. Разница от 8–10 п.п. на 100+ матчах — уже интересно.")
 
 
