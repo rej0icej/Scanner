@@ -188,6 +188,17 @@ def tg_base(cfg):
     return b.rstrip("/")
 
 
+def tg_request(cfg, token, method, params):
+    """Адрес и тело запроса к Telegram. Через Google Apps Script путь передаётся параметром tg_path
+    (адреса вида /exec/bot…/метод Google иногда не пропускает)."""
+    base = tg_base(cfg)
+    params = dict(params)
+    if "script.google" in base:
+        params["tg_path"] = f"bot{token}/{method}"
+        return base, urllib.parse.urlencode(params).encode()
+    return f"{base}/bot{token}/{method}", urllib.parse.urlencode(params).encode()
+
+
 def tg_poll_timeout(cfg):
     """Через Google Apps Script каждый запрос расходует суточный лимит, поэтому ждём сообщений дольше."""
     return 45 if "script.google" in tg_base(cfg) else 25
@@ -436,8 +447,7 @@ class Telegram:
             threading.Thread(target=self.worker, daemon=True).start()
 
     def api(self, method, **params):
-        data = urllib.parse.urlencode(params).encode()
-        url = f"{tg_base(self.cfg)}/bot{self.token}/{method}"
+        url, data = tg_request(self.cfg, self.token, method, params)
         with urllib.request.urlopen(url, data=data, timeout=40) as r:
             body = r.read()
         res = json.loads(body.decode())
@@ -526,8 +536,7 @@ class Telegram:
                 params = {"timeout": tg_poll_timeout(self.cfg)}
                 if offset:
                     params["offset"] = offset
-                data = urllib.parse.urlencode(params).encode()
-                url = f"{tg_base(self.cfg)}/bot{self.token}/getUpdates"
+                url, data = tg_request(self.cfg, self.token, "getUpdates", params)
                 with urllib.request.urlopen(url, data=data, timeout=tg_poll_timeout(self.cfg) + 30) as r:
                     res = json.loads(r.read().decode()).get("result") or []
                 for u in res:
