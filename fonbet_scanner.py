@@ -181,6 +181,13 @@ def save_cfg(cfg):
 
 
 # ---------------------- сеть ----------------------
+def tg_base(cfg):
+    """Адрес Telegram Bot API. Если с сервера api.telegram.org недоступен,
+    можно задать свой прокси-адрес: python3 fonbet_scanner.py tgapi https://..."""
+    b = (cfg or {}).get("tg_api") or os.environ.get("TG_API") or "https://api.telegram.org"
+    return b.rstrip("/")
+
+
 def http_get(url, timeout=15):
     req = urllib.request.Request(url, headers={
         "User-Agent": UA, "Accept": "application/json, text/plain, */*", "Accept-Encoding": "gzip",
@@ -425,7 +432,7 @@ class Telegram:
 
     def api(self, method, **params):
         data = urllib.parse.urlencode(params).encode()
-        url = f"https://api.telegram.org/bot{self.token}/{method}"
+        url = f"{tg_base(self.cfg)}/bot{self.token}/{method}"
         with urllib.request.urlopen(url, data=data, timeout=20) as r:
             return json.loads(r.read().decode())
 
@@ -509,7 +516,7 @@ class Telegram:
                 if offset:
                     params["offset"] = offset
                 data = urllib.parse.urlencode(params).encode()
-                url = f"https://api.telegram.org/bot{self.token}/getUpdates"
+                url = f"{tg_base(self.cfg)}/bot{self.token}/getUpdates"
                 with urllib.request.urlopen(url, data=data, timeout=40) as r:
                     res = json.loads(r.read().decode()).get("result") or []
                 for u in res:
@@ -3402,6 +3409,45 @@ def apply_cfg():
     BANK = cfg.get("bank") or BANK
 
 
+def tg_api_cmd():
+    """python3 fonbet_scanner.py tgapi https://адрес — задать прокси для Telegram; tgapi - — убрать."""
+    cfg = load_cfg()
+    v = sys.argv[2].strip() if len(sys.argv) > 2 else ""
+    if v == "-":
+        cfg.pop("tg_api", None); save_cfg(cfg); print("Telegram: снова напрямую, https://api.telegram.org")
+    elif v.startswith("http"):
+        cfg["tg_api"] = v.rstrip("/"); save_cfg(cfg); print("Telegram через:", cfg["tg_api"])
+    else:
+        print("Сейчас:", tg_base(cfg)); print("Задать: python3 fonbet_scanner.py tgapi https://адрес   убрать: tgapi -")
+
+
+def net_check():
+    """Проверка сети сервера: Telegram по IPv4 и IPv6, Фонбет."""
+    import socket, ssl
+    cfg = load_cfg()
+    hosts = []
+    for h in (urllib.parse.urlparse(tg_base(cfg)).hostname, "api.telegram.org", "line-lb51.bk6bba-resources.com"):
+        if h not in hosts: hosts.append(h)
+    for host in hosts:
+        try:
+            infos = socket.getaddrinfo(host, 443, 0, socket.SOCK_STREAM)
+        except Exception as e:
+            print(f"{host}: DNS не нашёл адрес ({e})"); continue
+        seen = set()
+        for fam, _, _, _, addr in infos:
+            ip = addr[0]
+            if ip in seen: continue
+            seen.add(ip)
+            kind = "IPv6" if fam == socket.AF_INET6 else "IPv4"
+            t0 = time.time()
+            try:
+                sk = socket.create_connection((ip, 443), timeout=6)
+                ssl.create_default_context().wrap_socket(sk, server_hostname=host).close()
+                print(f"{host} {kind} {ip}: ✓ {int((time.time()-t0)*1000)} мс")
+            except Exception as e:
+                print(f"{host} {kind} {ip}: ✗ {e}")
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     apply_cfg()
@@ -3410,6 +3456,6 @@ if __name__ == "__main__":
         C = {k: "" for k in C}
     try:
         {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "sets": sets_report, "tg": tg_check,
-         "learn": learn_report, "clean": clean_db}.get(cmd, run)()
+         "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
