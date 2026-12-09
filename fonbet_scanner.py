@@ -3405,6 +3405,9 @@ def apply_cfg():
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     apply_cfg()
+    if not sys.stdout.isatty():      # на сервере (служба, журнал) табло не нужно — только лента сигналов
+        BOARD = False
+        C = {k: "" for k in C}
     try:
         {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "sets": sets_report, "tg": tg_check,
          "learn": learn_report, "clean": clean_db}.get(cmd, run)()
