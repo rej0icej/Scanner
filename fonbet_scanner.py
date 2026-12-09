@@ -56,6 +56,9 @@ KELLY_FRAC, MAX_STAKE = 0.25, 0.02
 BOARD = True             # живое табло на экране (обновляется само); False — просто лента сигналов
 BOARD_EVERY = 3          # перерисовывать табло раз в N секунд
 SHIFT_PP, SHIFT_WINDOW = 15, 300     # ПЕРЕВЕС: шанс забить следующий гол вырос на 15 п.п. за 5 мин без гола
+GOAL_ALERT = 0.40        # ГОЛ НАЗРЕВАЕТ (обученный): шанс гола за 10 мин >= 40% ...
+GOAL_EDGE = 0.07         # ... и выше, чем у букмекера, на 7 п.п.
+GOAL_MIN_ROWS = 300      # обученная модель включается после стольких проверенных случаев
 BREW_RATIO, BREW_MIN, BREW_WINDOW = 1.30, 0.22, 240   # ГОЛ НАЗРЕВАЕТ: шанс гола за 10 мин вырос в 1.3 раза (и >= 22%)
 TT_SWING_FROM, TT_SWING_TO = 0.40, 0.65               # ПЕРЕЛОМ: шанс на сет был <= 40%, стал >= 65%
 
@@ -311,6 +314,9 @@ def db_open():
         t1 TEXT, t2 TEXT, seq TEXT, sets TEXT);
     CREATE TABLE IF NOT EXISTS tt_cb(ts REAL, id INT, setno INT, risky INT, player TEXT, opp TEXT,
         minp REAL, won INT);
+    CREATE TABLE IF NOT EXISTS fb_obs(ts REAL, id INT, minute INT, s1 INT, s2 INT, g10 REAL, rate REAL,
+        corners REAL, odrop REAL, rc INT, goal10 INT);
+    CREATE INDEX IF NOT EXISTS fb_obs_id ON fb_obs(id, ts);
     CREATE TABLE IF NOT EXISTS bets(ts REAL, id INT, match TEXT, market TEXT, sel TEXT, line TEXT,
         odd REAL, p REAL, ev REAL, stake REAL, minute INT, s1 INT, s2 INT,
         close_odd REAL, fs1 INT, fs2 INT, result TEXT, pnl REAL, UNIQUE(id, market, sel, line));
@@ -702,13 +708,72 @@ def fb_probs(m, st=None):
             "none": 1 - anyg, "g10": 1 - math.exp(-lam * min(10.0, rem) / rem), "src": src}
 
 
+def logit(p):
+    p = min(0.999, max(0.001, p))
+    return math.log(p / (1 - p))
+
+
+def sigm(z):
+    return 1 / (1 + math.exp(-max(-30, min(30, z))))
+
+
+class GoalModel:
+    """Сам учится предсказывать гол в ближайшие 10 мин по своей базе:
+    шанс букмекера + ускорение темпа по кэфам + угловые за 10 мин + падение кэфа фаворита + минута + удаления."""
+    PRIOR = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]     # старт = ровно как букмекер
+
+    def __init__(self, db):
+        self.db, self.w, self.n, self.last_fit = db, list(self.PRIOR), 0, 0
+        self.fit()
+
+    @staticmethod
+    def x(g10, rate, corners, drop, minute, rc):
+        return [1.0, logit(g10), max(-1, min(2, rate - 1)), min(6, corners) / 3, max(-0.3, min(0.5, drop)) * 5,
+                (minute or 0) / 90, float(rc)]
+
+    def fit(self):
+        rows = self.db.execute("SELECT g10, rate, corners, odrop, minute, rc, goal10 FROM fb_obs "
+                               "WHERE goal10 IS NOT NULL ORDER BY ts DESC LIMIT 30000").fetchall()
+        self.n, self.last_fit = len(rows), time.time()
+        if self.n < GOAL_MIN_ROWS:
+            return
+        w = list(self.PRIOR)
+        data = [(self.x(*r[:6]), r[6]) for r in rows]
+        lr, lam = 0.05, 0.002
+        for ep in range(4):
+            random_order = data[ep::4] + data[:ep:4] if ep else data
+            for xv, y in random_order:
+                g = sigm(sum(a * b for a, b in zip(w, xv))) - y
+                for i in range(len(w)):
+                    w[i] -= lr * (g * xv[i] + lam * (w[i] - self.PRIOR[i]))
+            lr *= 0.6
+        self.w = w
+
+    def ready(self):
+        return self.n >= GOAL_MIN_ROWS
+
+    def predict(self, *args):
+        return sigm(sum(a * b for a, b in zip(self.w, self.x(*args))))
+
+
+def horizon(p10, minutes, rem):
+    """Шанс гола за `minutes` из шанса за 10 мин (постоянный темп), не дальше конца матча."""
+    hz = -math.log(max(1e-6, 1 - p10)) / 10
+    return 1 - math.exp(-hz * min(minutes, rem))
+
+
 def fb_prob_line(m):
     pr = m.get("pr")
     if not pr:
         return ""
+    g = pr.get("goal")
+    learn = ""
+    if g:
+        learn = (f"\nПо обучению ({g['n']} случаев): гол за 5 мин {pct(g['p5'])} · 10 мин {pct(g['p10'])} · "
+                 f"15 мин {pct(g['p15'])} (букмекер за 10 мин: {pct(pr['g10'])})")
     return (f"След. гол: {m['t1']} {pct(pr['home'])} · {m['t2']} {pct(pr['away'])} · "
             f"не будет {pct(pr['none'])}\nГол в ближайшие 10 мин: {pct(pr['g10'])} "
-            f"(ждём ещё {pr['lam']:.1f} гола, {pr['src']})")
+            f"(ждём ещё {pr['lam']:.1f} гола, {pr['src']})" + learn)
 
 
 # ---------------------- настольный теннис ----------------------
@@ -1537,6 +1602,9 @@ class Scanner:
         self.cool = {}
         self.goal_ts = {}   # id -> время последнего гола
         self.hl_seen = {}
+        self.gm = GoalModel(db)
+        self.obs_ts = {}         # id -> когда последний раз записали наблюдение
+        self.last_resolve = 0
 
     def signal(self, m, kind, text, side=""):
         key = (m["id"], kind, side)
@@ -1615,6 +1683,9 @@ class Scanner:
                     who = m["t1"] if m["s1"] > prev["s1"] else m["t2"]
                     self.signal(m, "ГОЛ", f"Забил: {who}", side=f"{m['s1']}-{m['s2']}")
                 self.goal_ts[mid] = now
+                if m["s1"] + m["s2"] > prev["s1"] + prev["s2"]:
+                    self.db.execute("UPDATE fb_obs SET goal10=1 WHERE id=? AND goal10 IS NULL AND ts>=?",
+                                    (mid, now - 600))
                 self.frozen.add(mid)
                 h.clear()   # после гола кэфы «переписываются» — начинаем окно заново
             if not h or now - h[-1][0] >= 10 or tick != h[-1][1]["tick"]:
@@ -1660,8 +1731,49 @@ class Scanner:
                         self.signal(m, "ТБ", f"ТБ{m['tline']}: {old['tover']:.2f} → {m['tover']:.2f} "
                                     f"(−{drop:.0f}%) без гола — ждут гол")
 
-            # --- ПЕРЕВЕС / ГОЛ НАЗРЕВАЕТ: как меняется шанс гола (без гола в окне) ---
+            # --- обучение: признаки за последние минуты + запись наблюдения раз в минуту ---
             pr = m.get("pr")
+            if pr and pr["src"] != "по среднему" and 3 <= minute <= 88:
+                ts5, o5 = self.ago(h, 300)
+                rem = max(1.0, 94 - minute)
+                rate = 1.0
+                if o5 and o5.get("pr") and o5["pr"]["src"] != "по среднему" and now - ts5 >= 120:
+                    r_now = pr["lam"] / rem
+                    r_old = o5["pr"]["lam"] / max(1.0, 94 - (o5["minute"] or minute))
+                    rate = r_now / r_old if r_old > 0 else 1.0
+                ts10, o10 = self.ago(h, 600)
+                corners = 0
+                if o10 and o10["c1"] is not None and m["c1"] is not None:
+                    corners = (m["c1"] or 0) + (m["c2"] or 0) - (o10["c1"] or 0) - (o10["c2"] or 0)
+                drop = 0.0
+                if o5:
+                    for f in ("p1", "p2"):
+                        if o5[f] and m[f]:
+                            drop = max(drop, (o5[f] - m[f]) / o5[f])
+                feats = (pr["g10"], rate, corners, drop, minute, 1 if m["rc"] else 0)
+                if self.gm.ready():
+                    p10 = self.gm.predict(*feats)
+                    pr["goal"] = {"p10": p10, "p5": horizon(p10, 5, rem), "p15": horizon(p10, 15, rem),
+                                  "n": self.gm.n, "rate": rate, "corners": corners, "drop": drop}
+                if now - self.obs_ts.get(mid, 0) >= 60 and minute <= 80:
+                    self.obs_ts[mid] = now
+                    self.db.execute("INSERT INTO fb_obs VALUES(?,?,?,?,?,?,?,?,?,?,NULL)",
+                                    (now, mid, minute, m["s1"], m["s2"], round(pr["g10"], 4), round(rate, 3),
+                                     corners, round(drop, 4), 1 if m["rc"] else 0))
+                g = pr.get("goal")
+                if g and 10 <= minute <= 85 and g["p10"] >= GOAL_ALERT and g["p10"] - pr["g10"] >= GOAL_EDGE:
+                    why = []
+                    if rate > 1.1:
+                        why.append(f"темп по кэфам вырос в {rate:.1f} раза за 5 мин")
+                    if corners >= 2:
+                        why.append(f"угловых за 10 мин: {corners}")
+                    if drop >= 0.05:
+                        why.append(f"кэф фаворита упал на {drop * 100:.0f}% за 5 мин")
+                    self.signal(m, "ГОЛ НАЗРЕВАЕТ", f"Гол в ближайшие 10 мин: {pct(g['p10'])} "
+                                f"(букмекер {pct(pr['g10'])}); за 5 мин {pct(g['p5'])}, за 15 мин {pct(g['p15'])}"
+                                + (f"\nПочему: {'; '.join(why)}" if why else ""), side="learn")
+
+            # --- ПЕРЕВЕС / ГОЛ НАЗРЕВАЕТ: как меняется шанс гола (без гола в окне) ---
             if pr and pr["src"] != "по среднему" and 10 <= minute <= 85:
                 ts_old, old = self.ago(h, SHIFT_WINDOW)
                 if old and old.get("pr") and now - ts_old >= SHIFT_WINDOW * 0.6:
@@ -1708,6 +1820,13 @@ class Scanner:
                     if st:
                         self.check_value(m, st)
                         break
+        # обучение: «гола не было 10 мин» + переобучение раз в 30 мин
+        if now - self.last_resolve > 60:
+            self.last_resolve = now
+            self.db.execute("""UPDATE fb_obs SET goal10=0 WHERE goal10 IS NULL AND
+                ts < (SELECT last_ts FROM matches WHERE matches.id = fb_obs.id) - 600""")
+            if now - self.gm.last_fit > 1800:
+                self.gm.fit()
         # чистка ушедших матчей + расчёт ставок
         live_ids = {m["id"] for m in matches}
         for mid in [k for k in self.last if k not in live_ids]:
@@ -1767,14 +1886,16 @@ def fb_view(sc, limit=10, query=None):
     ms = [m for m in list(sc.last.values()) if not m.get("_gone") and m.get("minute") is not None]
     if query:
         ms = [m for m in ms if query in (m["t1"] + " " + m["t2"]).lower()]
-    ms.sort(key=lambda m: -((m.get("pr") or {}).get("g10") or 0))
+    ms.sort(key=lambda m: -(((m.get("pr") or {}).get("goal") or {}).get("p10")
+                             or (m.get("pr") or {}).get("g10") or 0))
     out = []
     for m in ms[:limit]:
         pr = m.get("pr")
         out.append(f"{m['minute']}' {short(m['t1'])} {m['s1']}:{m['s2']} {short(m['t2'])}")
         if pr:
+            g = pr.get("goal")
             out.append(f"   след.гол {pct(pr['home'])}/{pct(pr['away'])} · нет {pct(pr['none'])} · "
-                       f"10мин {pct(pr['g10'])}")
+                       f"10мин {pct(g['p10']) if g else pct(pr['g10'])}" + (" 🧠" if g else ""))
     return out, len(ms)
 
 
@@ -1965,6 +2086,30 @@ def report_bets(db):
     print("О ROI можно судить от ~300 ставок; на 30–50 ставках это в основном везение.")
 
 
+def goal_report(db):
+    rows = db.execute("SELECT g10, rate, corners, odrop, minute, rc, goal10 FROM fb_obs WHERE goal10 IS NOT NULL").fetchall()
+    print(f"\n⚽ Прогноз гола за 10 мин — проверено случаев: {len(rows)}")
+    if len(rows) < 50:
+        print("   Мало данных: каждую минуту каждого матча сканер записывает прогноз и через 10 мин проверяет.")
+        return
+    gm = GoalModel(db)
+    print("   Шанс (букмекер)   случаев   гол был   обученная модель говорила")
+    for lo in (0, .1, .2, .3, .4, .5):
+        b = [r for r in rows if lo <= r[0] < lo + .1 or (lo == .5 and r[0] >= .5)]
+        if len(b) < 10:
+            continue
+        act = sum(r[6] for r in b) / len(b)
+        lm = sum(gm.predict(*r[:6]) for r in b) / len(b) if gm.ready() else None
+        print(f"   {lo * 100:3.0f}–{(lo + .1) * 100 if lo < .5 else 100:.0f}%        {len(b):6}   {act * 100:5.0f}%"
+              + (f"      {lm * 100:.0f}%" if lm is not None else ""))
+    if gm.ready():
+        names = ["база", "шанс букмекера", "темп по кэфам", "угловые за 10 мин", "падение кэфа", "минута", "удаление"]
+        print("   Чему научилась модель (вес; 0 — признак не помогает):")
+        for nm, w0, w in zip(names[1:], GoalModel.PRIOR[1:], gm.w[1:]):
+            print(f"     {nm:<18} {w:+.2f}")
+    print("   Хорошо, если «гол был» близко к шансу. Если обученная модель ближе к факту, чем букмекер — она полезна.")
+
+
 def report():
     db = db_open()
     now = time.time()
@@ -1985,6 +2130,7 @@ def report():
         res[kind] = (w + ok, n + 1)
     if not res:
         print("Пока нет завершённых матчей с сигналами.")
+        goal_report(db)
         report_bets(db)
         return
     print("Сигнал       зашло / всего")
@@ -1994,6 +2140,7 @@ def report():
     print("Итоговый счёт берётся по последнему увиденному — держите сканер до конца матчей.")
     n = db.execute("SELECT COUNT(*) FROM ticks").fetchone()[0]
     print(f"В базе записей: {n}")
+    goal_report(db)
     report_bets(db)
 
 
