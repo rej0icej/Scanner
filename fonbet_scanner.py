@@ -2318,6 +2318,7 @@ class TTScanner:
         ok = winner == fav
         tr["n"] += 1
         tr["ok"] += ok
+        tr.setdefault("log", []).append(f"{'✅' if ok else '❌'} {i}-й сет {a}:{b} — {winner} (прогноз {fav} {pct(pf)})")
         self.tg.send(f"{'✅' if ok else '❌'} 🏓 ИТОГ ПРОГНОЗА · {i}-й сет\n{t['t1']} – {t['t2']}\n"
                      f"Сет {a}:{b} — взял {winner}. Прогноз был: {fav} {pct(pf)}", route="tt")
 
@@ -2329,8 +2330,7 @@ class TTScanner:
         pts = sum(a + b for a, b in t["done"])
         lines = [f"🏁 🏓 ИТОГ МАТЧА · {t['t1']} – {t['t2']}",
                  f"Счёт по сетам {t['s1']}:{t['s2']}, очков всего {pts}"]
-        if tr["n"]:
-            lines.append(f"Сеты: угадано {tr['ok']} из {tr['n']}")
+        lines += sets_summary(tr, "сет", t["t1"], t["t2"], f"{t['s1']}:{t['s2']}")
         if tr.get("total"):
             L, over = tr["total"]
             try:
@@ -2409,6 +2409,23 @@ def tennis_scores(a, b, s, need):
         rec(x, y + 1, pr * (1 - s))
     rec(a, b, 1.0)
     return sorted(out.items(), key=lambda kv: -kv[1])[:3]
+
+
+def sets_summary(tr, word, t1, t2, score):
+    """Строки итога матча по сетам/периодам: каждый прогноз — прошёл или нет, и какие сеты не понадобились."""
+    out = []
+    if tr.get("n"):
+        out.append(f"{word.capitalize()}ы: угадано {tr['ok']} из {tr['n']}")
+    out += tr.get("log", [])
+    left = tr.get("sets") or {}
+    for k in sorted(left):
+        w = left[k]
+        fav, pf = (t1, w) if w >= 0.5 else (t2, 1 - w)
+        out.append(f"➖ {k}-й {word}: прогноз {fav} {pct(pf)} — не понадобился"
+                   + (f" (матч закончился {score})" if score else ""))
+    if not tr.get("n") and not left:
+        out.append(f"По {word}ам прогнозов не было (сканер подключился к матчу поздно)")
+    return out
 
 
 def pick3(p3, names):
@@ -2745,6 +2762,8 @@ class SportScanner:
                 g = f" {m['parts'][k - 1][0]}:{m['parts'][k - 1][1]}" if len(m["parts"]) >= k else ""
                 tr["n"] += 1
                 tr["ok"] += winner == fav
+                tr.setdefault("log", []).append(f"{'✅' if winner == fav else '❌'} {k}-й сет{g} — {winner} "
+                                                f"(прогноз {fav} {pct(pf)})")
                 self.tg.send(f"{'✅' if winner == fav else '❌'} 🎾 ИТОГ ПРОГНОЗА · {k}-й сет\n{m['t1']} – {m['t2']}\n"
                              f"Сет{g} — взял {winner}. Прогноз был: {fav} {pct(pf)}", route=self.sport)
         if m["fin"] or max(a, b) >= need:
@@ -2886,6 +2905,8 @@ class SportScanner:
         ok15 = (d1 + d2 >= 2) == (side == "больше")
         tr["n"] += 1
         tr["ok"] += ok
+        tr.setdefault("log", []).append(f"{'✅' if ok else '❌'} {k}-й период {d1}:{d2} — {names[act]} (прогноз {nm} {pct(o[i])}); "
+                                        f"{'✅' if ok15 else '❌'} шайб {d1 + d2} ({side} 1.5)")
         self.tg.send(f"{'✅' if ok else '❌'} 🏒 ИТОГ ПРОГНОЗА · {k}-й период\n{m['t1']} – {m['t2']}\n"
                      f"Период {d1}:{d2} — {names[act]}. Прогноз был: {nm} {pct(o[i])}\n"
                      f"{'✅' if ok15 else '❌'} Шайб в периоде: {d1 + d2} (прогноз: {side} 1.5 — {pct(pp)})",
@@ -2907,8 +2928,7 @@ class SportScanner:
                 self.hk_period_result(m, tr, 3, r1 - sn[3][0], r2 - sn[3][1], names)
             lines.append(f"🏁 🏒 ИТОГ МАТЧА · {m['t1']} – {m['t2']}")
             lines.append(f"Осн. время {r1}:{r2}" + (f", итог {m['s1']}:{m['s2']}" if (m["s1"], m["s2"]) != (r1, r2) else ""))
-            if tr["n"]:
-                lines.append(f"Периоды: угадано {tr['ok']} из {tr['n']}")
+            lines += sets_summary(tr, "период", m["t1"], m["t2"], None)
             if tr.get("match"):
                 i, nm = pick3(tr["match"], names)
                 act = res3(r1 - r2)
@@ -2924,8 +2944,7 @@ class SportScanner:
                 return          # матч не доигран (снятие/линия пропала) — итог не считаем
             lines.append(f"🏁 🎾 ИТОГ МАТЧА · {m['t1']} – {m['t2']}")
             lines.append(f"Счёт по сетам {a}:{b}" + (f" ({' '.join(f'{x}-{y}' for x, y in m['parts'])})" if m["parts"] else ""))
-            if tr["n"]:
-                lines.append(f"Сеты: угадано {tr['ok']} из {tr['n']}")
+            lines += sets_summary(tr, "сет", m["t1"], m["t2"], f"{a}:{b}")
             if tr.get("match") is not None:
                 w = tr["match"]
                 fav, pf = (m["t1"], w) if w >= 0.5 else (m["t2"], 1 - w)
