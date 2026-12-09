@@ -1866,6 +1866,18 @@ class TTLearn:
                         g[j] += e * x[j]
                 w = [w[j] - 0.5 * (g[j] / n + LEARN_L2 * (w[j] - prior[j])) for j in range(5)]
             self.w[kind] = w
+        # калибровка: когда говорили «60–70%», как часто сбывалось на деле
+        self.cal = {}
+        for kind in ("set", "match", "tover"):
+            tab = {}
+            for pf, y in self.db.execute("SELECT pf, y FROM tt_pred WHERE kind=? AND y IS NOT NULL AND pf IS NOT NULL "
+                                         "ORDER BY ts DESC LIMIT 6000", (kind,)):
+                f = max(pf, 1 - pf)
+                b = min(9, max(5, int(f * 10)))
+                v = tab.setdefault(b, [0, 0])
+                v[0] += 1
+                v[1] += (pf >= 0.5) == (y == 1)
+            self.cal[kind] = tab
         for r in (0, 1):
             rows = self.db.execute("SELECT y - pm FROM tt_pred WHERE kind='total' AND risky=? AND y IS NOT NULL "
                                    "ORDER BY ts DESC LIMIT 1500", (r,)).fetchall()
@@ -1886,9 +1898,24 @@ class TTLearn:
             pass
         self.fit_ts = time.time()
 
+    def calib(self, kind, p):
+        """Поправка на самоуверенность: если «60–70%» на деле сбывались в 55%, то и сейчас считаем ближе к 55%."""
+        if p is None:
+            return p
+        tab = (getattr(self, "cal", {}) or {}).get(kind) or {}
+        f = max(p, 1 - p)
+        v = tab.get(min(9, max(5, int(f * 10))))
+        if not v or v[0] < 40:
+            return p
+        f2 = max(0.5, min(f, (v[1] + 30 * f) / (v[0] + 30)))      # только вниз: смелее, чем показала практика, не делаем
+        return f2 if p >= 0.5 else 1 - f2
+
     def muted(self, g):
         v = self.vroi.get(g)
-        return bool(v and v[0] >= VALUE_MUTE_N and v[2] and v[1] / v[2] * 100 < VALUE_MUTE_ROI)
+        if not (v and v[2]):
+            return False
+        roi = v[1] / v[2] * 100
+        return (v[0] >= VALUE_MUTE_N and roi < VALUE_MUTE_ROI) or (v[0] >= 20 and roi < -15)
 
     def maybe_fit(self):
         if time.time() - self.fit_ts > LEARN_EVERY:
@@ -2326,18 +2353,21 @@ class TTScanner:
             cands = []
             for k, (pl, w, _) in fut:
                 so = t["sets_odds"].get(k)
+                w = self.learn.calib("set", w)
                 cands.append((f"{k}-й сет — {t['t1'] if w >= 0.5 else t['t2']}", max(w, 1 - w), 2,
                               ("set", k, 1 if w >= 0.5 else 2), (so[0] if w >= 0.5 else so[1]) if so else None))
             if pr.get("total"):
                 T = pr["total"]
                 side = "ТБ" if T["over"] >= 0.5 else "ТМ"
                 try:
-                    cands.append((f"тотал очков {side} {float(T['line']):g}", max(T["over"], 1 - T["over"]), 2,
+                    cands.append((f"тотал очков {side} {float(T['line']):g}", max(self.learn.calib("tover", T["over"]),
+                                                                                 1 - self.learn.calib("tover", T["over"])), 2,
                                   ("tot", float(T["line"]), side),
                                   (t.get("tover") if side == "ТБ" else t.get("tunder")) if T["mkt"] is not None else None))
                 except (TypeError, ValueError):
                     pass
-            cands.append((f"матч — {t['t1'] if pr['match'] >= 0.5 else t['t2']}", max(pr["match"], 1 - pr["match"]), 2,
+            pmc = self.learn.calib("match", pr["match"])
+            cands.append((f"матч — {t['t1'] if pr['match'] >= 0.5 else t['t2']}", max(pmc, 1 - pmc), 2,
                           ("match", 1 if pr["match"] >= 0.5 else 2), t["p1"] if pr["match"] >= 0.5 else t["p2"]))
             dec = decide(cands, t["risky"])
             if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""), top=dec_head(dec)) \
@@ -2456,6 +2486,7 @@ class TTScanner:
                 continue          # по этому рынку уже есть ставка — не ставим ещё раз (и на соперника тоже)
             pl1 = (self.learn.combine("match", pm, mk1) if market == "ТТ Матч"
                    else self.learn.combine("set", pm, mk1, TTLearn.ctx(t)))
+            pl1 = self.learn.calib("match" if market == "ТТ Матч" else "set", pl1)
             for sel, odd, pmod, pmkt, name in (("П1", o1, pm, mk1, t["t1"]), ("П2", o2, 1 - pm, 1 - mk1, t["t2"])):
                 p = pl1 if sel == "П1" else 1 - pl1
                 ev = (p * odd - 1) * 100
@@ -2488,6 +2519,7 @@ class TTScanner:
             return
         learned = "tover" in self.learn.w
         po = self.learn.combine("tover", T["over"], T["mkt"]) if learned else 0.35 * T["over"] + 0.65 * T["mkt"]
+        po = self.learn.calib("tover", po)
         need = TT_EV_MIN if learned else TT_EV_MIN + 4     # пока не обучился — осторожнее
         for sel, odd, pmod, pmkt in (("ТБ", t["tover"], T["over"], T["mkt"]),
                                      ("ТМ", t["tunder"], 1 - T["over"], 1 - T["mkt"])):
