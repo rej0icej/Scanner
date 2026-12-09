@@ -2364,6 +2364,8 @@ class TTScanner:
                     + "".join("\n• " + w for w in (pr.get("why") or [])))
             cands = []
             for k, (pl, w, _) in fut:
+                if k != t["cur_no"] + 1:
+                    continue        # решение — только по ближайшему следующему сету: на дальние кэфа ещё нет, и сет может не случиться
                 so = t["sets_odds"].get(k)
                 w0, w = w, self.learn.calib("set", w)
                 cands.append((f"{k}-й сет — {t['t1'] if w >= 0.5 else t['t2']}", max(w, 1 - w), 2,
