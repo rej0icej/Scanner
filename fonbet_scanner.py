@@ -4531,14 +4531,14 @@ def bot_answer(text, sc, tt):
     if q in ("сброс", "reset pick", "заново"):
         PICK_BUF.clear()
         return "Сравнение очищено. Пересылайте прогнозы — выберу лучший."
-    dbs = {"fb": sc.db if sc else None, "tt": tt.db if tt else None}
+    dbs = {"fb": getattr(sc, "db", None), "tt": getattr(tt, "db", None)}
     dbs.update({o.sport: o.db for o in OTHERS})
     ans = pick_best(text, dbs)
     if ans:
         return ans
     if q in ("сводка", "итоги", "серии", "daily"):
         parts = []
-        for route, db in ([("fb", sc.db)] if sc else []) + ([("tt", tt.db)] if tt else []) + [(o.sport, o.db) for o in OTHERS]:
+        for route, db in ([("fb", sc.db)] if getattr(sc, "db", None) else []) + ([("tt", tt.db)] if getattr(tt, "db", None) else []) + [(o.sport, o.db) for o in OTHERS]:
             if dec_log_rows(db):
                 parts.append(f"📊 {ROUTE_NAMES.get(route, route)}\n" + "\n".join(daily_lines(db) + streak_lines(db)))
         return "\n\n".join(parts) or "Сыгравших решений пока нет — сводка появится после первых итогов."
