@@ -2649,16 +2649,18 @@ class TTScanner:
                     continue        # решение — только по ближайшему следующему сету: на дальние кэфа ещё нет, и сет может не случиться
                 so = t["sets_odds"].get(k)
                 w0, w = w, self.learn.calib("set", w)
-                cands.append((f"{k}-й сет — {t['t1'] if w >= 0.5 else t['t2']}", max(w, 1 - w), 2,
-                              ("set", k, 1 if w >= 0.5 else 2), (so[0] if w >= 0.5 else so[1]) if so else None, w0))
+                f1 = w >= 0.5
+                fav = (f"{k}-й сет — {t['t1'] if f1 else t['t2']}", max(w, 1 - w), 2,
+                       ("set", k, 1 if f1 else 2), (so[0] if f1 else so[1]) if so else None, w0 if f1 else 1 - w0)
+                dog = (f"{k}-й сет — {t['t2'] if f1 else t['t1']}", min(w, 1 - w), 2,
+                       ("set", k, 2 if f1 else 1), (so[1] if f1 else so[0]) if so else None, 1 - w0 if f1 else w0)
+                cands.append(pick2(fav, dog))
             if pr.get("total"):
                 T = pr["total"]
-                side = "ТБ" if T["over"] >= 0.5 else "ТМ"
                 try:
-                    cands.append((f"тотал очков {side} {float(T['line']):g}", max(self.learn.calib("tover", T["over"]),
-                                                                                 1 - self.learn.calib("tover", T["over"])), 2,
-                                  ("tot", float(T["line"]), side),
-                                  (t.get("tover") if side == "ТБ" else t.get("tunder")) if T["mkt"] is not None else None))
+                    hasm = T["mkt"] is not None
+                    cands.append(tot2("тотал очков", float(T["line"]), self.learn.calib("tover", T["over"]),
+                                      t.get("tover") if hasm else None, t.get("tunder") if hasm else None))
                 except (TypeError, ValueError):
                     pass
             pmc = self.learn.calib("match", pr["match"])
@@ -2677,10 +2679,11 @@ class TTScanner:
                     odd = f" @ {d['odd']}" if d.get("odd") else ""
                     if not d.get("odd") and d["lvl"] != "ПРОПУСК":
                         odd = odd_hint(d["p"])      # кэфа ещё нет — в каком диапазоне брать
+                    dg = "🐶 андердог · " if d["label"].startswith("🐶") else ""
                     if d["key"][0] == "set":
-                        rows.append(f"{d['key'][1]}-й сет: {d['label'].split(' — ', 1)[-1]} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
+                        rows.append(f"{dg}{d['key'][1]}-й сет: {d['label'].split(' — ', 1)[-1]} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
                     else:
-                        rows.append(f"Тотал {d['label'].replace('тотал очков ', '')}: {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
+                        rows.append(f"{dg}Тотал {d['label'].replace('🐶 ', '').replace('тотал очков ', '')}: {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
                 if not rows:
                     return
                 text = (f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, идёт {t['cur_no']}-й"
@@ -3146,6 +3149,48 @@ DEC_ODD_MIN = 1.60        # 🟢/🟡 — только с кэфом от 1.60
 DEC_VALUE = 1.05          # ...и только value: кэф выше справедливого (1/шанс) хотя бы на 5%
 
 
+DOG_EV = 10               # 🐶 андердог: кэф на него завышен — ожидаемая выгода от +10%
+DOG_ODDS = (1.60, 3.50)   # слишком длинные кэфы — лотерея, не берём
+
+
+def _ev(c):
+    return c[1] * c[4] - 1 if c and len(c) > 4 and c[4] and c[1] else None
+
+
+def pick2(fav, dog):
+    """Фаворит по модели или андердог: если на фаворита кэф занижен, а на андердога завышен
+    настолько, что ставка на андердога в плюс (EV от DOG_EV) — кандидат андердог с пометкой 🐶."""
+    e = _ev(dog)
+    if e is not None and e * 100 >= DOG_EV and DOG_ODDS[0] <= dog[4] <= DOG_ODDS[1]:
+        return ("🐶 " + dog[0],) + tuple(dog[1:])
+    return fav
+
+
+def dog3(probs, odds, names, label, keyf):
+    """Исход 1Х2: лучший не-фаворитный исход, если кэф на него завышен (EV от DOG_EV)."""
+    fav = max(range(3), key=lambda i: probs[i])
+    best = None
+    for i in range(3):
+        if i == fav or not odds[i]:
+            continue
+        e = probs[i] * odds[i] - 1
+        if e * 100 >= DOG_EV and DOG_ODDS[0] <= odds[i] <= DOG_ODDS[1] and (best is None or e > best[0]):
+            best = (e, (f"🐶 {label} — {names[i]}", probs[i], 3, keyf(i), odds[i]))
+    return best[1] if best else None
+
+
+def tot2(label, line, pover, o_over, o_under, raw=None):
+    """Тотал: сторона по модели или 🐶 противоположная, если на неё кэф завышен."""
+    side = "ТБ" if pover >= 0.5 else "ТМ"
+    oth = "ТМ" if side == "ТБ" else "ТБ"
+    po = max(pover, 1 - pover)
+    ro = None if raw is None else (raw if side == "ТБ" else 1 - raw)
+    fav = (f"{label} {side} {line:g}", po, 2, ("tot", line, side), o_over if side == "ТБ" else o_under, ro)
+    dog = (f"{label} {oth} {line:g}", 1 - po, 2, ("tot", line, oth), o_under if side == "ТБ" else o_over,
+           None if ro is None else 1 - ro)
+    return pick2(fav, dog)
+
+
 def odd_from(p):
     """С какого кэфа брать: не ниже 1.60 и не ниже справедливого + 5%."""
     return max(DEC_ODD_MIN, DEC_VALUE / p)
@@ -3153,6 +3198,10 @@ def odd_from(p):
 
 def odd_hint(p):
     return f" · брать от {odd_from(p):.2f}"
+
+
+def DEC_DOG_EV():
+    return DOG_EV
 
 
 def _dec_one(cands, risky, rule):
@@ -3166,6 +3215,11 @@ def _dec_one(cands, risky, rule):
         ev = (p * odd - 1) * 100 if odd else None
         why = ""
         lvl = "БРАТЬ" if p >= DEC_TAKE[n] else "ОСТОРОЖНО" if p >= DEC_CARE[n] else "ПРОПУСК"
+        if label.startswith("🐶"):
+            if ev is not None and ev >= DEC_DOG_EV() and DOG_ODDS[0] <= odd <= DOG_ODDS[1]:
+                lvl, why = "ОСТОРОЖНО", f"андердог: кэф {odd} завышен, справедливый {1 / p:.2f}"
+            else:
+                lvl, why = "ПРОПУСК", "андердог: после поправки на точность выгоды нет"
         if rule == "p" and ev is not None and round(ev) <= DEC_P_EV_FLOOR and lvl != "ПРОПУСК":
             lvl, why = "ПРОПУСК", f"кэф {odd} сильно ниже справедливого {1 / p:.2f} (EV {ev:+.0f}%)"
         if rule == "ev":
@@ -3348,7 +3402,7 @@ PICK_TTL = 300           # сравниваются все, что пришли 
 _DEC_RE = re.compile(r"^(🟢 БРАТЬ|🟡 ОСТОРОЖНО): (.+?)(?: @ ([\d.]+))? \((\d+)%[^)]*\)")
 _SKIP_RE = re.compile(r"^⚪ ПРОПУСК — .*?\(лучшее: (.+?) (\d+)%(?: @ ([\d.]+))?\)")
 _SPORT_ICON = {"🏓": "tt", "⚽": "fb", "🏒": "hockey", "🎾": "tennis"}
-_SHORT_RE = re.compile(r"^(?:💰 )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))?(?: · брать от [\d.]+(?: до [\d.]+)?)? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|⚪ ПРОПУСК)")
+_SHORT_RE = re.compile(r"^(?:💰 |🐶 андердог · )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))?(?: · брать от [\d.]+(?: до [\d.]+)?)? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|⚪ ПРОПУСК)")
 
 
 def pick_parse(text):
@@ -3363,6 +3417,8 @@ def pick_parse(text):
         if m and head:
             lvl = {"🟢": "БРАТЬ", "🟡": "ОСТОРОЖНО", "⚪": "ПРОПУСК"}[m.group(5)[:1]]
             label = (m.group(1) + (" — " + m.group(2).strip() if m.group(2).strip() else "")).strip()
+            if ln.startswith("🐶"):
+                label = "🐶 " + label
             out.append({"lvl": lvl, "label": label, "p": int(m.group(3)) / 100,
                         "odd": float(m.group(4)) if m.group(4) else None,
                         "title": head[2:].split(" · ")[0].strip()[:60], "sport": "tt", "risky": "договорные" in head})
@@ -4060,12 +4116,13 @@ class SportScanner:
         hot = bool(fut) and abs(min(fut.items())[1][1] - 0.5) >= 0.15
         cands = [(f"{k}-й сет — {m['t1'] if w >= 0.5 else m['t2']}", max(w, 1 - w), 2, ("set", k, 1 if w >= 0.5 else 2))
                  for k, (pl, w) in fut.items()]
-        cands.append((f"матч — {m['t1'] if r['match'] >= 0.5 else m['t2']}", max(r["match"], 1 - r["match"]), 2,
-                      ("match", 1 if r["match"] >= 0.5 else 2), m["p1"] if r["match"] >= 0.5 else m["p2"]))
+        f1 = r["match"] >= 0.5
+        cands.append(pick2((f"матч — {m['t1'] if f1 else m['t2']}", max(r["match"], 1 - r["match"]), 2,
+                            ("match", 1 if f1 else 2), m["p1"] if f1 else m["p2"]),
+                           (f"матч — {m['t2'] if f1 else m['t1']}", min(r["match"], 1 - r["match"]), 2,
+                            ("match", 2 if f1 else 1), m["p2"] if f1 else m["p1"])))
         if tot:
-            side = "ТБ" if tot[1] >= 0.5 else "ТМ"
-            cands.append((f"тотал геймов {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
-                          m["tover"] if side == "ТБ" else m["tunder"]))
+            cands.append(tot2("тотал геймов", tot[0], tot[1], m["tover"], m["tunder"]))
         dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)))
         self.send(m, "ПРОГНОЗ", f"Идёт {stage}-й сет — прогноз наперёд:\n" + "\n".join(lines),
                   (mid, "ahead", stage), hot=False, top=dec_head(dec), quiet=is_quiet(dec))
@@ -4171,10 +4228,11 @@ class SportScanner:
                           ("p15", k, o15 >= 0.5)))
         i, nm = pick3(om, names)
         cands.append((f"матч (осн. время) — {nm}", om[i], 3, ("m3", i), (m["p1"], m["x"], m["p2"])[i]))
+        dg = dog3(om, (m["p1"], m["x"], m["p2"]), names, "матч (осн. время)", lambda j: ("m3", j))
+        if dg:
+            cands[-1] = dg
         if tot:
-            side = "ТБ" if tot[1] >= 0.5 else "ТМ"
-            cands.append((f"тотал матча {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
-                          m["tover"] if side == "ТБ" else m["tunder"]))
+            cands.append(tot2("тотал матча", tot[0], tot[1], m["tover"], m["tunder"]))
         dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)))
         self.send(m, "ПРОГНОЗ", title + "\n" + "\n".join(lines), (mid, "ahead", per), top=dec_head(dec), quiet=is_quiet(dec))
         if FORECASTS == "off":
@@ -4887,10 +4945,11 @@ class Scanner:
             cands.append((f"2-й тайм — {'больше' if o15 >= 0.5 else 'меньше'} 1.5 гола", max(o15, 1 - o15), 2, ("h215", o15 >= 0.5)))
         i, nm = pick3(vd or om, names)
         cands.append((f"исход матча — {nm}", (vd or om)[i], 3, ("m3", i), (m["p1"], m["x"], m["p2"])[i]))
+        dg = dog3(vd or om, (m["p1"], m["x"], m["p2"]), names, "исход матча", lambda j: ("m3", j))
+        if dg:
+            cands[-1] = dg
         if tot:
-            side = "ТБ" if tot[1] >= 0.5 else "ТМ"
-            cands.append((f"тотал {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
-                          m["tover"] if side == "ТБ" else m["tunder"]))
+            cands.append(tot2("тотал", tot[0], tot[1], m["tover"], m["tunder"]))
         dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)))
         if not is_quiet(dec):
             self.tg.send((dec_head(dec) + "\n" if dec else "") +
@@ -5283,12 +5342,13 @@ class CyberScanner:
             odds = (m["p1"], m["x"], m["p2"])
             i = max(range(3), key=lambda j: q[j])
             cands.append((f"исход — {names[i]}", q[i], 3, ("m3", i), odds[i], mod[i]))
+            dg = dog3(q, odds, names, "исход", lambda j: ("m3", j))
+            if dg:
+                cands[-1] = dg
         if pr.get("over") is not None and m["tover"] and m["tunder"]:
             mk = (1 / m["tover"]) / (1 / m["tover"] + 1 / m["tunder"])
             q = BLEND * pr["over"] + (1 - BLEND) * mk
-            side = "ТБ" if q >= 0.5 else "ТМ"
-            cands.append((f"тотал {side} {m['tline']:g}", max(q, 1 - q), 2, ("tot", m["tline"], side),
-                          m["tover"] if side == "ТБ" else m["tunder"], pr["over"] if side == "ТБ" else 1 - pr["over"]))
+            cands.append(tot2("тотал", m["tline"], q, m["tover"], m["tunder"], pr["over"]))
         if not cands:
             return
         cands = calib_cands(self.db, cands)
