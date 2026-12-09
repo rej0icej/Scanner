@@ -5595,6 +5595,8 @@ def bot_answer(text, sc, tt):
         return ans
     if q in ("лесенки", "лесенка", "ladders", "ladder"):
         return tt.hist.ladder_report() if getattr(tt, "hist", None) else "Настольный теннис выключен."
+    if q in ("сеты", "по сетам", "номер сета", "setno"):
+        return setno_report(tt.db if tt else None)
     if q in ("сравнение", "сравни", "compare", "спорт"):
         return compare_report()
     if q in ("кэфы", "кэф", "коэффициенты", "odds"):
@@ -6441,6 +6443,69 @@ def learn_report():
     print("📚 Самообучение — настольный теннис\n" + L.stats())
 
 
+def setno_report(db=None):
+    """Какой по счёту сет (1-й…7-й) сканер угадывает чаще: прогнозы и решения по номеру сета."""
+    db = db or db_open("tt")
+    out = ["🏓 Точность по номеру сета"]
+    try:
+        rows = db.execute("SELECT id, stage, pf, pk, y FROM tt_pred WHERE kind='next' AND y IS NOT NULL "
+                          "AND pf IS NOT NULL ORDER BY ts").fetchall()
+        cur = db.execute("SELECT stage, pf, pk, y FROM tt_pred WHERE kind='set' AND y IS NOT NULL "
+                         "AND pf IS NOT NULL").fetchall()
+    except sqlite3.Error:
+        rows, cur = [], []
+    first = {}
+    for mid, st, pf, pk, y in rows:           # прогноз на сет — самый ранний по матчу (из перерыва)
+        first.setdefault((mid, st // 10), (pf, pk, y))
+    by = {}
+    for (mid, k), (pf, pk, y) in first.items():
+        by.setdefault(k, []).append((pf, pk, y))
+    for st, pf, pk, y in cur:                 # 1-й сет — прогноз до/в начале матча
+        if st == 1:
+            by.setdefault(1, []).append((pf, pk, y))
+    def acc(lst):
+        ok = sum(1 for pf, _, y in lst if (pf >= 0.5) == (y >= 0.5))
+        conf = [x for x in lst if max(x[0], 1 - x[0]) >= 0.57]
+        okc = sum(1 for pf, _, y in conf if (pf >= 0.5) == (y >= 0.5))
+        mk = [x for x in lst if x[1]]
+        okm = sum(1 for _, pk, y in mk if (pk >= 0.5) == (y >= 0.5))
+        return ok, conf, okc, mk, okm
+    out.append("Прогноз на сет (наш фаворит взял сет?):")
+    if not by:
+        out.append("  пока нет сыгравших прогнозов")
+    for k in sorted(by):
+        lst = by[k]
+        ok, conf, okc, mk, okm = acc(lst)
+        line = f"  {k}-й сет: {len(lst)} прогн., угадано {ok / len(lst):.0%}"
+        if conf:
+            line += f" · уверенные (от 57%): {len(conf)}, угадано {okc / len(conf):.0%}"
+        if mk:
+            line += f" · фаворит Фонбета: {okm / len(mk):.0%}"
+        out.append(line + ("  (мало — пока не вывод)" if len(lst) < 50 else ""))
+    dec = {}
+    for lbl, lvl, odd, ok in db.execute("SELECT label, lvl, odd, ok FROM dec_log").fetchall() if \
+            db.execute("SELECT name FROM sqlite_master WHERE name='dec_log'").fetchone() else []:
+        m = re.search(r"(\d)-й сет", lbl or "")
+        if m:
+            dec.setdefault(int(m.group(1)), []).append((lvl, odd, ok))
+    if dec:
+        out.append("Решения по сетам (все цвета):")
+        for k in sorted(dec):
+            lst = dec[k]
+            hit = sum(o for _, _, o in lst) / len(lst)
+            wo = [(odd, o) for _, odd, o in lst if odd]
+            line = f"  {k}-й сет: {len(lst)} реш., зашло {hit:.0%}"
+            if wo:
+                roi = sum((odd - 1) if o else -1 for odd, o in wo) / len(wo)
+                line += f" · с кэфом {len(wo)}, ROI {roi:+.0%}"
+            out.append(line + ("  (мало — пока не вывод)" if len(lst) < 30 else ""))
+    if len(by) > 1:
+        best = max((k for k in by if len(by[k]) >= 50), key=lambda k: acc(by[k])[0] / len(by[k]), default=None)
+        if best:
+            out.append(f"Чаще всего угадывает: {best}-й сет. Помните: «угадано» без кэфа — ещё не плюс, смотрите ROI.")
+    return "\n".join(out)
+
+
 def sets_report():
     db = db_open("tt")
     h = SetHistory(db)
@@ -6636,7 +6701,7 @@ if __name__ == "__main__":
         BOARD = False
         C = {k: "" for k in C}
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "tg": tg_check, "compare": lambda: print(compare_report()), "ladders": lambda: print(SetHistory(db_open("tt")).ladder_report()),
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "setno": lambda: print(setno_report()), "tg": tg_check, "compare": lambda: print(compare_report()), "ladders": lambda: print(SetHistory(db_open("tt")).ladder_report()),
          "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check, "api": api_check, "daily": daily_cmd}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
