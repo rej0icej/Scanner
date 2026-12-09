@@ -1597,6 +1597,8 @@ class SetHistory:
         self.pl = {}        # игрок -> {"W": [взял след., всего], "L": [...], "all": [сетов взял, всего]}
         self.h2h = {}       # (игрок, игрок) -> [побед 1-го, всего]
         self.ppat = {}      # (игрок, его ход последних сетов В/П) -> [взял следующий, всего] — лесенка игрока
+        self.hpat = {}      # ((игрок, игрок), ход глазами 1-го по алфавиту) -> [1-й взял следующий, всего]
+        self.hseq = {}      # (игрок, игрок) -> последние лесенки их очных матчей глазами 1-го
         self.n = 0
         self.elo, self.nsets = {}, {}
         self.lpat = {}      # (лига, префикс A/B) -> [следующий взял A, всего] — у каждой лиги своя статистика
@@ -1710,6 +1712,16 @@ class SetHistory:
                     r[0] += c == me
                     r[1] += 1
         key = tuple(sorted((t1, t2)))
+        me0 = "1" if t1 == key[0] else "2"             # очная лесенка — глазами 1-го по алфавиту
+        mine0 = "".join("В" if c == me0 else "П" for c in seq)
+        for i in range(1, len(seq)):
+            for dep in range(1, min(PL_DEPTH, i) + 1):
+                r = self.hpat.setdefault((key, mine0[:i][-dep:]), [0, 0])
+                r[0] += seq[i] == me0
+                r[1] += 1
+        hs = self.hseq.setdefault(key, [])
+        hs.append(mine0)
+        del hs[:-6]
         h = self.h2h.setdefault(key, [0, 0])
         h[0] += (seq.count("1") > seq.count("2")) == (t1 == key[0])
         h[1] += 1
@@ -1805,6 +1817,22 @@ class SetHistory:
             rate = r[0] / r[1]
             adj += sign * (rate - 0.5) * r[1] / (r[1] + TT_HIST_K) * 0.5
             out.append(f"{str(name).split()[0]} после своих {pat}: брал следующий {r[0]} из {r[1]} ({pct(rate)})")
+        key = tuple(sorted((t["t1"], t["t2"])))          # их совместные (очные) матчи
+        me0 = "1" if t["t1"] == key[0] else "2"
+        mine0 = "".join("В" if c == me0 else "П" for c in seq)
+        sur = lambda n: str(n).split()[0]
+        for dep in range(min(PL_DEPTH, len(mine0)), 0, -1):
+            r = self.hpat.get((key, mine0[-dep:]))
+            if r and r[1] >= H2H_MIN:
+                rate = r[0] / r[1]
+                adj += (1 if me0 == "1" else -1) * (rate - 0.5) * r[1] / (r[1] + TT_HIST_K) * 0.5
+                who, k_ = (key[0], r[0]) if rate >= 0.5 else (key[1], r[1] - r[0])
+                out.append(f"очные {sur(key[0])}–{sur(key[1])}: после такого же хода ({mine0[-dep:]} у {sur(key[0])}) "
+                           f"следующий брал {sur(who)} {k_} из {r[1]}")
+                break
+        hs = self.hseq.get(key)
+        if hs and len(hs) >= 2:
+            out.append(f"их прошлые матчи (глазами {sur(key[0])}): " + " · ".join(hs[-4:]))
         return max(-PL_MAX_ADJ, min(PL_MAX_ADJ, adj)), out
 
     def ladder(self, t):
@@ -1852,7 +1880,8 @@ class SetHistory:
             f"Лесенки: пока мало матчей в базе (нужно от {TT_LEAGUE_MIN} в лиге)."
 
 
-PL_DEPTH, PL_MIN, PL_MAX_ADJ = 3, 8, 0.08   # лесенка игрока: до 3 прошлых сетов, от 8 его случаев
+PL_DEPTH, PL_MIN, PL_MAX_ADJ = 3, 8, 0.10
+H2H_MIN = 4             # очная лесенка пары — от стольких их случаев   # лесенка игрока: до 3 прошлых сетов, от 8 его случаев
 TT_LEAGUE_MIN = 20       # своя статистика лиги — от стольких матчей с таким же ходом сетов
 TT_LEAGUE_STRONG = 60    # от стольких — лесенке лиги можно сильнее сдвигать шанс
 TT_LEAGUE_MAX_ADJ = 0.25
@@ -2920,7 +2949,7 @@ class TTScanner:
                     rows.append(lad)
                 _, plad = self.hist.player_ladder(t)
                 if plad:
-                    rows.append("🪜 По игрокам (В — взял сет, П — проиграл): " + " · ".join(plad))
+                    rows.append("🪜 По игрокам (В — взял сет, П — проиграл):\n   " + "\n   ".join(plad))
                 text = (f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, идёт {t['cur_no']}-й"
                         + (" · ⚠️ договорные" if t["risky"] else "") + "\n" + "\n".join(rows))
                 sline, sgo = streak_state(self.db)
