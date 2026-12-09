@@ -5568,7 +5568,7 @@ def dump_tt():
 
 
 CYBER_SPORT_RE = re.compile(r"кибер|esport|e-sport|киберспорт|fifa|fc 2\d|nba ?2k|nhl ?2\d|виртуал|virtual|"
-                            r"counter|cs ?2|dota|valorant|league of legends|mortal|tekken|efootball|ufc ?\d", re.I)
+                            r"counter|cs ?2|dota|valorant|league of legends|mortal|tekken|efootball|ufc ?\d|нард|backgammon|шахмат|chess", re.I)
 
 
 def dump_cyber():
