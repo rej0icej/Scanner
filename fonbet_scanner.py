@@ -1596,6 +1596,7 @@ class SetHistory:
         self.base = {}      # (risky, длина) -> [A, всего] — «обычно» для сравнения
         self.pl = {}        # игрок -> {"W": [взял след., всего], "L": [...], "all": [сетов взял, всего]}
         self.h2h = {}       # (игрок, игрок) -> [побед 1-го, всего]
+        self.parts = {}     # из чего сложилась последняя поправка: лига / игроки / очные (за 1-го игрока)
         self.ppat = {}      # (игрок, его ход последних сетов В/П) -> [взял следующий, всего] — лесенка игрока
         self.hpat = {}      # ((игрок, игрок), ход глазами 1-го по алфавиту) -> [1-й взял следующий, всего]
         self.hseq = {}      # (игрок, игрок) -> последние лесенки их очных матчей глазами 1-го
@@ -1742,6 +1743,7 @@ class SetHistory:
         if not seq:
             return 0.0, []
         adj, why = 0.0, []
+        self.parts = {}
         rel = rel_seq(seq)
         lg = league_key(t.get("league"))
         lc, lb = self.lpat.get((lg, rel)), self.lbase.get((lg, len(rel)))
@@ -1764,6 +1766,7 @@ class SetHistory:
             w = c[1] / (c[1] + TT_HIST_K)
             d = (rate - usual) * w * (1 if seq[0] == "1" else -1)
             adj += d
+            self.parts["лига"] = d
             who = t["t1"] if seq[0] == "1" else t["t2"]
             other = t["t2"] if seq[0] == "1" else t["t1"]
             pn = pattern_name(rel)
@@ -1809,13 +1812,17 @@ class SetHistory:
         if not seq:
             return 0.0, []
         adj, out = 0.0, []
+        self.parts.pop("игроки", None)
+        self.parts.pop("очные", None)
         for name, me, sign in ((t["t1"], "1", 1), (t["t2"], "2", -1)):
             mine = "".join("В" if c == me else "П" for c in seq)
             pat, r = self.player_pat(name, mine)
             if not r:
                 continue
             rate = r[0] / r[1]
-            adj += sign * (rate - 0.5) * r[1] / (r[1] + TT_HIST_K) * 0.5
+            x = sign * (rate - 0.5) * r[1] / (r[1] + TT_HIST_K) * 0.5
+            adj += x
+            self.parts["игроки"] = self.parts.get("игроки", 0.0) + x
             out.append(f"{str(name).split()[0]} после своих {pat}: брал следующий {r[0]} из {r[1]} ({pct(rate)})")
         key = tuple(sorted((t["t1"], t["t2"])))          # их совместные (очные) матчи
         me0 = "1" if t["t1"] == key[0] else "2"
@@ -1825,7 +1832,9 @@ class SetHistory:
             r = self.hpat.get((key, mine0[-dep:]))
             if r and r[1] >= H2H_MIN:
                 rate = r[0] / r[1]
-                adj += (1 if me0 == "1" else -1) * (rate - 0.5) * r[1] / (r[1] + TT_HIST_K) * 0.5
+                x = (1 if me0 == "1" else -1) * (rate - 0.5) * r[1] / (r[1] + TT_HIST_K) * 0.5
+                adj += x
+                self.parts["очные"] = x
                 who, k_ = (key[0], r[0]) if rate >= 0.5 else (key[1], r[1] - r[0])
                 out.append(f"очные {sur(key[0])}–{sur(key[1])}: после такого же хода ({mine0[-dep:]} у {sur(key[0])}) "
                            f"следующий брал {sur(who)} {k_} из {r[1]}")
@@ -2857,9 +2866,13 @@ class TTScanner:
                 # коротко: что выбрать — следующий сет и тотал, у каждого своё решение
                 decs = [x for x in (decide([c], t["risky"], self.db) for c in cands) if x and x["p"] >= COIN]
                 lg = league_key(t.get("league"))
+                finals = []
                 for d in decs:
                     d["lg"] = lg
                     lad_gate(self.db, d, t["done"], lg)
+                    fr = self.final_row(t, d)
+                    if fr:
+                        finals.append(fr)
                 rows = []
                 for d in decs:
                     odd = f" @ {d['odd']}" if d.get("odd") else ""
@@ -2944,6 +2957,7 @@ class TTScanner:
                                 + f" ({DEC_ICON[b['lvl']]}) · ставка {max(1, round(BANK * 0.01))} (1% банка)")
                 if vl:
                     rows += ["Варианты:"] + vl
+                rows += finals
                 lad = self.hist.ladder(t)
                 if lad:
                     rows.append(lad)
@@ -3215,6 +3229,29 @@ class TTScanner:
             self.settle_total(t)
             self.hist.add(t, t.get("risky", False), t.get("league", ""))
             self.learn.log_p0(t, self.p0.get(t["id"]))
+
+    def final_row(self, t, d):
+        """Итоговая оценка ставки на сет: рынок + лесенки лиги, игроков и очных — и как такие заходили."""
+        key = tuple(d["key"])
+        if key[0] != "set" or key[1] - 1 != len(t["done"]):
+            return None                       # раскладка — только когда все прошлые сеты сыграны
+        self.hist.adjust(t, t["risky"])
+        sg = 1 if key[2] == 1 else -1
+        comp = {k: sg * v for k, v in self.hist.parts.items() if abs(v) >= 0.005}
+        d["agree"] = sum(1 for v in comp.values() if v >= 0.01) - sum(1 for v in comp.values() if v <= -0.01)
+        nm = t["t1"] if key[2] == 1 else t["t2"]
+        bits = []
+        so = t["sets_odds"].get(key[1])
+        if so and so[0] and so[1]:
+            pm = (1 / so[key[2] - 1]) / (1 / so[0] + 1 / so[1])
+            bits.append(f"рынок {pct(pm)}")
+        bits += [f"{k} {v * 100:+.0f}" for k, v in comp.items()]
+        if d.get("odd"):
+            bits.append(f"EV {d['p'] * d['odd'] - 1:+.0%}")
+        st = agree_stats(self.db, d["agree"])
+        hist = (f" · когда лесенки {agree_bucket(d['agree'])}: зашло {st[1]:.0%}, ROI {st[2]:+.0%} ({st[0]})"
+                + (" — мало" if st[0] < LAD_MIN else "")) if st else ""
+        return f"🧮 Итог {key[1]}-й сет — {nm} {pct(d['p'])}: " + " · ".join(bits) + hist
 
     def track_set(self, t, i, a, b):
         """Итог прогноза на сет: прошло или нет — сразу, как сет закончился."""
@@ -4166,17 +4203,34 @@ def lad_log(db, d, winners, ok):
     if pat is None:
         return
     lad_table(db)
-    db.execute("INSERT INTO lad_dec(ts, lg, setno, live, pat, p, odd, ok, fam) VALUES(?,?,?,?,?,?,?,?,?)",
+    db.execute("INSERT INTO lad_dec(ts, lg, setno, live, pat, p, odd, ok, fam, agree) VALUES(?,?,?,?,?,?,?,?,?,?)",
                (time.time(), d["lg"], key[1], int("live" in key), pat, d["p"], d.get("odd"), int(ok),
-                league_family(d["lg"])))
+                league_family(d["lg"]), d.get("agree")))
 
 
 def lad_table(db):
     db.execute("CREATE TABLE IF NOT EXISTS lad_dec(ts REAL, lg TEXT, setno INT, live INT, pat TEXT, p REAL, odd REAL, ok INT)")
-    try:
-        db.execute("ALTER TABLE lad_dec ADD COLUMN fam TEXT DEFAULT ''")
-    except sqlite3.Error:
-        pass
+    for col in ("fam TEXT DEFAULT ''", "agree INT"):
+        try:
+            db.execute(f"ALTER TABLE lad_dec ADD COLUMN {col}")
+        except sqlite3.Error:
+            pass
+
+
+def agree_bucket(a):
+    return "за" if a >= 2 else "скорее за" if a == 1 else "против" if a <= -1 else "нейтрально"
+
+
+def agree_stats(db, a):
+    """Как заходили ставки, когда лесенки (лига, игроки, очные) были так же за/против выбора."""
+    lad_table(db)
+    lo, hi = {"за": (2, 9), "скорее за": (1, 1), "против": (-9, -1), "нейтрально": (0, 0)}[agree_bucket(a)]
+    rows = db.execute("SELECT odd, ok FROM lad_dec WHERE agree BETWEEN ? AND ? AND odd IS NOT NULL "
+                      "ORDER BY ts DESC LIMIT 400", (lo, hi)).fetchall()
+    if not rows:
+        return None
+    xs = [(o - 1) if ok else -1.0 for o, ok in rows]
+    return len(xs), sum(ok for _, ok in rows) / len(xs), sum(xs) / len(xs)
 
 
 def lad_stats(db, lg, pat, live):
@@ -4230,6 +4284,10 @@ def lad_report(db):
     for live, pat, odd, ok in rows:
         g.setdefault((live, pat), []).append((odd - 1) if ok else -1.0)
     out = ["Лесенки по ставкам (В — наш игрок взял прошлый сет, П — проиграл; последние сеты слева направо):"]
+    for b, a_ in (("за", 2), ("скорее за", 1), ("нейтрально", 0), ("против", -1)):
+        st = agree_stats(db, a_)
+        if st:
+            out.append(f"  когда лесенки {b}: {st[0]} ст., зашло {st[1]:.0%}, ROI {st[2]:+.0%}" + ("  (мало)" if st[0] < LAD_MIN else ""))
     for (live, pat), xs in sorted(g.items(), key=lambda kv: -len(kv[1]))[:14]:
         n = len(xs)
         m = sum(xs) / n
