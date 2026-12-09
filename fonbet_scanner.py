@@ -2821,6 +2821,97 @@ def _dec_one(cands, risky, rule):
     return best[1] if best else None
 
 
+DAILY_HOUR = 9           # во сколько (по часам сервера) присылать сводку за прошедшие сутки
+
+
+def dec_log_add(db, d, ok):
+    """Каждое сыгравшее решение — отдельной строкой: из них сводка за сутки и проверка серий."""
+    db.execute("CREATE TABLE IF NOT EXISTS dec_log(ts REAL, lvl TEXT, label TEXT, p REAL, odd REAL, ok INT)")
+    db.execute("INSERT INTO dec_log VALUES(?,?,?,?,?,?)",
+               (time.time(), d["lvl"], d["label"][:80], d["p"], d.get("odd"), int(ok)))
+
+
+def dec_log_rows(db, since=0):
+    try:
+        return db.execute("SELECT ts, lvl, p, odd, ok FROM dec_log WHERE ts >= ? ORDER BY ts", (since,)).fetchall()
+    except sqlite3.Error:
+        return []
+
+
+def daily_lines(db, hours=24):
+    """Как сработали ВСЕ решения сканера за сутки — не только те, на которые вы зашли."""
+    rows = dec_log_rows(db, time.time() - hours * 3600)
+    if not rows:
+        return ["За сутки сыгравших решений нет."]
+    out = []
+    for lv in ("БРАТЬ", "ОСТОРОЖНО", "ПРОПУСК"):
+        r = [x for x in rows if x[1] == lv]
+        if r:
+            w = sum(x[4] for x in r)
+            out.append(f"{DEC_ICON[lv]}: {len(r)} — ✅ {w} · ❌ {len(r) - w} ({w / len(r):.0%})")
+    for name, lv in (("Ставка 1 на каждое 🟢", ("БРАТЬ",)), ("Ставка 1 на каждое 🟢+🟡", ("БРАТЬ", "ОСТОРОЖНО"))):
+        r = [x for x in rows if x[1] in lv and x[3]]
+        if r:
+            pf = sum((x[3] - 1) if x[4] else -1 for x in r)
+            out.append(f"{name}: {len(r)} ст., итог {pf:+.1f} (ROI {pf / len(r):+.0%})")
+    st = [x[4] for x in rows if x[1] != "ПРОПУСК"]
+    if st:
+        best = worst = cur = 0
+        prev = None
+        for v in st:
+            cur = cur + 1 if v == prev else 1
+            prev = v
+            if v:
+                best = max(best, cur)
+            else:
+                worst = max(worst, cur)
+        out.append(f"Самая длинная серия за сутки (🟢+🟡): ✅ {best} подряд · ❌ {worst} подряд")
+    return out
+
+
+def streak_lines(db):
+    """Есть ли «серии» на самом деле: зависит ли исход решения от исходов предыдущих (по всей базе)."""
+    st = [x[4] for x in dec_log_rows(db) if x[1] != "ПРОПУСК"]
+    if len(st) < 60:
+        return [f"Проверка серий: нужно 60+ сыгравших 🟢/🟡, сейчас {len(st)}."]
+    out = ["Проверка серий (🟢+🟡, вся база):"]
+    base = sum(st) / len(st)
+    out.append(f"  в среднем заходит {base:.0%} из {len(st)}")
+    found = False
+    for k, name in ((1, "1"), (2, "2"), (3, "3")):
+        aw = [st[i] for i in range(k, len(st)) if all(st[i - j] for j in range(1, k + 1))]
+        al = [st[i] for i in range(k, len(st)) if not any(st[i - j] for j in range(1, k + 1))]
+        if len(aw) < 15 or len(al) < 15:
+            continue
+        pw, pl = sum(aw) / len(aw), sum(al) / len(al)
+        pp = (sum(aw) + sum(al)) / (len(aw) + len(al))
+        se = (pp * (1 - pp) * (1 / len(aw) + 1 / len(al))) ** 0.5 or 1
+        z = (pw - pl) / se
+        mark = ""
+        if abs(z) >= 2.6:
+            found = True
+            mark = " ← похоже на настоящую закономерность"
+        out.append(f"  после {name} ✅ подряд: заходит {pw:.0%} ({len(aw)}) · после {name} ❌ подряд: {pl:.0%} ({len(al)})"
+                   f" · z={z:+.1f}{mark}")
+    out.append("  Вывод: серии есть — исход зависит от предыдущих." if found else
+               "  Вывод: серий нет — после побед и после проигрышей заходит примерно одинаково, ловить «полосу» бессмысленно.")
+    return out
+
+
+def daily_send(cfg, tg, scanners):
+    """Раз в сутки, в DAILY_HOUR, — сводка по каждому виду спорта в его бота/группу."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    if datetime.now().hour < DAILY_HOUR or cfg.get("daily_sent") == today:
+        return
+    cfg["daily_sent"] = today
+    save_cfg(cfg)
+    for route, db in scanners:
+        if not dec_log_rows(db, time.time() - 86400):
+            continue
+        tg.send(f"📊 {ROUTE_NAMES.get(route, route)} · СВОДКА ЗА СУТКИ\n" + "\n".join(daily_lines(db) + streak_lines(db)),
+                route=route)
+
+
 def dec_roi_add(db, rule, d, ok):
     """Условная ставка 1 на каждое БРАТЬ/ОСТОРОЖНО — сравниваем правила не по % угаданного, а по деньгам:
     правило «по выгоде» берёт кэфы повыше, угадывает реже, но должно платить больше."""
@@ -2919,6 +3010,7 @@ def dec_report(db, tr, facts, title="Решение"):
         if ok is not None:
             src_stat(db, "Решение " + d["lvl"], ok)
             dec_roi_add(db, d.get("rule", "ev"), d, ok)
+            dec_log_add(db, d, ok)
             alt = d.get("alt")
             if alt:
                 ok2 = dec_resolve(alt, facts)
@@ -4320,7 +4412,14 @@ def bot_answer(text, sc, tt):
                 "Чаты: добавьте бота в группу и напишите там /football, /tt, /hockey, /tennis или /hot (важное).\n"
                 "/where — куда что приходит, /reset — отвязать чат\n"
                 "• обучение — насколько точны прогнозы по теннису и чему сканер научился\n"
+                "• сводка — все решения за сутки и проверка «серий»\n"
                 "• имя игрока или команды — подробно по матчу")
+    if q in ("сводка", "итоги", "серии", "daily"):
+        parts = []
+        for route, db in ([("fb", sc.db)] if sc else []) + ([("tt", tt.db)] if tt else []) + [(o.sport, o.db) for o in OTHERS]:
+            if dec_log_rows(db):
+                parts.append(f"📊 {ROUTE_NAMES.get(route, route)}\n" + "\n".join(daily_lines(db) + streak_lines(db)))
+        return "\n\n".join(parts) or "Сыгравших решений пока нет — сводка появится после первых итогов."
     if q in ("обучение", "learn", "точность") and tt:
         return "📚 🏓 ОБУЧЕНИЕ\n" + tt.learn.stats()
     for o in OTHERS:
@@ -4429,6 +4528,11 @@ def run():
                 except Exception as e:
                     LOG.append(f"{datetime.now():%H:%M} ⚠️ {o.icon}: {e!r}"[:90])
             fails = 0
+            try:
+                daily_send(cfg, tg, ([("fb", sc.db)] if fb_on else []) + ([("tt", tt.db)] if tt else [])
+                           + [(o.sport, o.db) for o in others])
+            except Exception as e:
+                LOG.append(f"{datetime.now():%H:%M} ⚠️ сводка: {e!r}"[:90])
             if time.time() - last_clean > 86400:
                 last_clean = time.time()
                 for d_ in [sc.db] + ([tt.db] if tt else []) + [o.db for o in others]:
@@ -4557,6 +4661,16 @@ def goal_report(db):
         for nm, w0, w in zip(names[1:], GoalModel.PRIOR[1:], gm.w[1:]):
             print(f"     {nm:<18} {w:+.2f}")
     print("   Хорошо, если «гол был» близко к шансу. Если обученная модель ближе к факту, чем букмекер — она полезна.")
+
+
+def daily_cmd():
+    for route, name in (("fb", "football"), ("tt", "tt"), ("hockey", "hockey"), ("tennis", "tennis")):
+        if not os.path.exists(db_path(name)):
+            continue
+        db = db_open(name)
+        if dec_log_rows(db):
+            print(f"\n📊 {ROUTE_NAMES[route]}")
+            print("\n".join(daily_lines(db) + streak_lines(db)))
 
 
 def report():
@@ -4995,6 +5109,6 @@ if __name__ == "__main__":
         C = {k: "" for k in C}
     try:
         {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "sets": sets_report, "tg": tg_check,
-         "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check, "api": api_check}.get(cmd, run)()
+         "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check, "api": api_check, "daily": daily_cmd}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
