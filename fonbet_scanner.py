@@ -895,6 +895,16 @@ class Dossier:
         return base
 
     @staticmethod
+    def h2h_counts(games, hid):
+        w = d = l = 0
+        for hg, ag, home_id in games[:10]:
+            if hg is None or ag is None:
+                continue
+            ours, theirs = (hg, ag) if home_id == hid else (ag, hg)
+            w, d, l = w + (ours > theirs), d + (ours == theirs), l + (ours < theirs)
+        return (w, d, l) if w + d + l else None
+
+    @staticmethod
     def h2h_line(games, hid, t1, t2, unit):
         w = d = l = goals = n = 0
         for hg, ag, home_id in games[:10]:
@@ -913,13 +923,15 @@ class Dossier:
         if not it:
             return {"text": None, "miss": True}
         t1, t2 = m["t1"], m["t2"]
-        lines, pick = [], None
+        lines, pick, form, h2h = [], None, None, None
         if sport == "football":
             pr = self.call("football", "/predictions", fixture=it["id"])
             if pr:
                 p = pr[0]
                 th, ta = (p.get("teams") or {}).get("home") or {}, (p.get("teams") or {}).get("away") or {}
                 fh, fa = (th.get("last_5") or {}).get("form"), (ta.get("last_5") or {}).get("form")
+                if pct_num(fh) is not None and pct_num(fa) is not None:
+                    form = (pct_num(fh), pct_num(fa))
                 sh, sa = (th.get("league") or {}).get("form") or "", (ta.get("league") or {}).get("form") or ""
                 if fh or sa:
                     lines.append(f"Форма (посл. 5): {t1} {fh or '-'} ({sh[-5:] or '-'}) · {t2} {fa or '-'} ({sa[-5:] or '-'})")
@@ -935,6 +947,7 @@ class Dossier:
                 games = [((g.get("goals") or {}).get("home"), (g.get("goals") or {}).get("away"),
                           g["teams"]["home"]["id"]) for g in raw]
                 hl = self.h2h_line(games, it["hid"], t1, t2, "гола")
+                h2h = self.h2h_counts(games, it["hid"])
                 if hl:
                     lines.append(hl)
                 pp = (p.get("predictions") or {})
@@ -964,10 +977,12 @@ class Dossier:
                 games = [((g.get("scores") or {}).get("home"), (g.get("scores") or {}).get("away"),
                           g["teams"]["home"]["id"]) for g in fin]
                 hl = self.h2h_line(games, it["hid"], t1, t2, "шайбы")
+                h2h = self.h2h_counts(games, it["hid"])
                 if hl:
                     lines.append(hl)
         src = "API-Football" if sport == "football" else "API-Hockey"
-        return {"text": f"📋 Досье ({src}):\n" + "\n".join(lines) if lines else None, "pick": pick}
+        return {"text": f"📋 Досье ({src}):\n" + "\n".join(lines) if lines else None, "pick": pick,
+                "form": form, "h2h": h2h}
 
 
 class Highlightly:
@@ -2627,6 +2642,70 @@ def tennis_scores(a, b, s, need):
     return sorted(out.items(), key=lambda kv: -kv[1])[:3]
 
 
+def src_acc(db, src):
+    try:
+        r = db.execute("SELECT n, ok FROM src_stat WHERE src=?", (src,)).fetchone()
+    except sqlite3.Error:
+        return None, 0
+    return ((r[1] / r[0]) if r and r[0] else None), (r[0] if r else 0)
+
+
+def verdict(db, mk3, dz, names, sport):
+    """Итог без ИИ: рынок — основа; источники (мнение API-Football, форма, очные) двигают его чуть-чуть,
+    и только настолько, насколько они сами угадывали раньше лучше рынка. Возвращает (p3, строки)."""
+    p = list(mk3)
+    notes, agree = [f"рынок: {names[0]} {pct(mk3[0])} · ничья {pct(mk3[1])} · {names[2]} {pct(mk3[2])}"], []
+    fav_mk = max(range(3), key=lambda k: mk3[k])
+    acc_m, n_m = src_acc(db, "Рынок")
+
+    def weight(src, base):
+        acc, n = src_acc(db, src)
+        if n < 30 or acc is None or acc_m is None:
+            return base                            # мало данных — маленький вес
+        return max(0.0, min(0.4, base + (acc - acc_m) * 2))
+    if dz and dz.get("pick"):
+        af = dz["pick"]
+        tot = sum(af) or 1
+        af = [x / tot for x in af]
+        w = weight("API-Football", 0.15)
+        p = [(1 - w) * a + w * b for a, b in zip(p, af)]
+        k = max(range(3), key=lambda i: af[i])
+        notes.append(f"API-Football за {names[k]} {pct(af[k])} (вес {w:.0%})")
+        agree.append(k == fav_mk)
+    if dz and dz.get("form"):
+        fh, fa = dz["form"]
+        shift = max(-0.04, min(0.04, (fh - fa) * 0.06))
+        if abs(shift) >= 0.01:
+            p[0], p[2] = p[0] + shift, p[2] - shift
+            k = 0 if shift > 0 else 2
+            notes.append(f"форма за {names[k]} ({pct(fh)} против {pct(fa)})")
+            agree.append(k == fav_mk)
+    if dz and dz.get("h2h"):
+        w_, d_, l_ = dz["h2h"]
+        n = w_ + d_ + l_
+        if n >= 4 and abs(w_ - l_) / n >= 0.3:
+            shift = max(-0.03, min(0.03, (w_ - l_) / n * 0.04))
+            p[0], p[2] = p[0] + shift, p[2] - shift
+            k = 0 if w_ > l_ else 2
+            notes.append(f"очные за {names[k]} ({max(w_, l_)} из {n})")
+            agree.append(k == fav_mk)
+    p = [max(0.01, x) for x in p]
+    t = sum(p)
+    p = [x / t for x in p]
+    k = max(range(3), key=lambda i: p[i])
+    if not agree:
+        tag = "только рынок — досье нет"
+    elif all(agree) and k == fav_mk:
+        tag = "источники согласны с рынком ✅"
+    elif not any(agree):
+        tag = "источники против рынка ⚠️"
+    else:
+        tag = "источники расходятся ⚠️"
+    strong = bool(agree) and all(agree) and p[k] >= 0.55
+    head = f"⚖️ {'🔥 ' if strong else ''}Вердикт: {names[k]} {pct(p[k])} — {tag}"
+    return p, [head, "  " + " · ".join(notes)], strong
+
+
 def src_stat(db, src, ok):
     """Счёт «угадал / не угадал» по каждому внешнему источнику — видно, кому из них верить."""
     db.execute("CREATE TABLE IF NOT EXISTS src_stat(src TEXT PRIMARY KEY, n INT, ok INT)")
@@ -3111,8 +3190,16 @@ class SportScanner:
         title = f"Идёт {per}-й период — прогноз наперёд:" if minute % 20 > 0 or minute == 0 \
             else f"Перерыв, впереди {per}-й период — прогноз наперёд:"
         dz = DOSSIER.get("hockey", mid) if DOSSIER else None
-        if dz and per == 1:
-            lines.append(dz["text"])
+        if per == 1:
+            if dz:
+                lines.append(dz["text"])
+            if m["p1"] and m["x"] and m["p2"]:
+                inv = [1 / m["p1"], 1 / m["x"], 1 / m["p2"]]
+                vd, vl, _ = verdict(self.db, [i / sum(inv) for i in inv], dz, names, "hockey")
+                lines += vl
+                if FORECASTS != "off":
+                    tr0 = self.track.setdefault(mid, {"per": {}, "n": 0, "ok": 0})
+                    tr0["vd"], tr0["mk"] = vd, [i / sum(inv) for i in inv]
         self.send(m, "ПРОГНОЗ", title + "\n" + "\n".join(lines), (mid, "ahead", per))
         if FORECASTS == "off":
             return
@@ -3164,6 +3251,12 @@ class SportScanner:
                 side, pp = ("ТБ", over) if over >= 0.5 else ("ТМ", 1 - over)
                 hit = (r1 + r2 > L) == (side == "ТБ")
                 lines.append(f"{'✅' if hit else '❌'} Тотал: прогноз {side} {L:g} ({pct(pp)}) — забили {r1 + r2}")
+            act = res3(r1 - r2)
+            for key, label in (("vd", "⚖️ Вердикт"), ("mk", "Рынок (фаворит по кэфам)")):
+                if tr.get(key):
+                    i, nm = pick3(tr[key], names)
+                    lines.append(f"{'✅' if act == i else '❌'} {label} (осн. время): {nm} {pct(tr[key][i])} — {names[act]}")
+                    src_stat(self.db, {"vd": "Вердикт", "mk": "Рынок"}[key], act == i)
         else:
             a, b = m["s1"], m["s2"]
             if max(a, b) < self.tn_need(m):
@@ -3774,12 +3867,22 @@ class Scanner:
         if FORECASTS == "off":
             return
         dz = DOSSIER.get("football", mid) if DOSSIER else None
-        if dz and stage == 1:
-            lines.append(dz["text"])
+        vd = None
+        if stage == 1:
+            if dz:
+                lines.append(dz["text"])
+            if m["p1"] and m["x"] and m["p2"]:
+                inv = [1 / m["p1"], 1 / m["x"], 1 / m["p2"]]
+                vd, vl, strong = verdict(self.db, [i / sum(inv) for i in inv], dz, names, "football")
+                lines += vl
         self.tg.send(f"🔮 ⚽ ПРОГНОЗ · {minute}'\n{head}\n{m['league']}\n{title}\n" + "\n".join(lines), route="fb")
         tr = self.track.setdefault(mid, {})
         if dz and dz.get("pick"):
             tr["af"] = dz["pick"]
+        if vd:
+            tr["vd"] = vd
+            inv = [1 / m["p1"], 1 / m["x"], 1 / m["p2"]]
+            tr["mk"] = [i / sum(inv) for i in inv]
         if half:
             tr["half"] = half
         tr["match"] = om
@@ -3813,12 +3916,17 @@ class Scanner:
             side, pp = ("ТБ", over) if over >= 0.5 else ("ТМ", 1 - over)
             hit = (f1 + f2 > L) == (side == "ТБ")
             lines.append(f"{'✅' if hit else '❌'} Тотал: прогноз {side} {L:g} ({pct(pp)}) — забили {f1 + f2}")
-        if tr.get("af"):
-            i, nm = pick3(tr["af"], names)
-            act = res3(f1 - f2)
-            ok = act == i
-            lines.append(f"{'✅' if ok else '❌'} Мнение API-Football: {nm} {pct(tr['af'][i])} — {names[act]}")
-            src_stat(self.db, "API-Football", ok)
+        act = res3(f1 - f2)
+        for key, label in (("vd", "⚖️ Вердикт"), ("af", "Мнение API-Football"), ("mk", "Рынок (фаворит по кэфам)")):
+            if tr.get(key):
+                i, nm = pick3(tr[key], names)
+                ok = act == i
+                lines.append(f"{'✅' if ok else '❌'} {label}: {nm} {pct(tr[key][i])} — {names[act]}")
+                src_stat(self.db, {"vd": "Вердикт", "af": "API-Football", "mk": "Рынок"}[key], ok)
+        acc = [(s, *src_acc(self.db, s)) for s in ("Вердикт", "Рынок", "API-Football")]
+        acc = [f"{s} {a:.0%} ({n})" for s, a, n in acc if a is not None and n >= 10]
+        if acc:
+            lines.append("Точность за всё время: " + " · ".join(acc))
         self.tg.send("\n".join(lines), route="fb")
 
     def settle(self, m):
