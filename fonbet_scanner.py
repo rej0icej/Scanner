@@ -4643,6 +4643,47 @@ def single_instance():
     return f
 
 
+STATE_KEEP = 4 * 3600    # состояние старше 4 часов при запуске не подхватываем
+STATE_EVERY = 30         # как часто сохранять (с)
+PERSIST = {   # что помнить между перезапусками: обещанные прогнозы и всё, что нужно для их итога
+    "fb": ("track", "ah_sent", "ht_score", "fc_sent", "alerts", "last", "goal_ts"),
+    "tt": ("track",),
+    "other": ("track", "ah_sent", "snaps", "p_open", "tn_bo5", "reg", "anchor", "gone", "last"),
+}
+
+
+def state_path(name):
+    return os.path.join(DIR, f"state_{name}.pkl")
+
+
+def state_save(obj, name, attrs):
+    import pickle
+    try:
+        tmp = state_path(name) + ".tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump({a: getattr(obj, a) for a in attrs if hasattr(obj, a)}, f)
+        os.replace(tmp, state_path(name))
+    except Exception as e:
+        LOG.append(f"{datetime.now():%H:%M} ⚠️ сохранение {name}: {e!r}"[:90])
+
+
+def state_load(obj, name, attrs):
+    """После перезапуска (обновление, сбой) — продолжаем следить за начатыми матчами и присылаем их итоги."""
+    import pickle
+    path = state_path(name)
+    if not os.path.exists(path) or time.time() - os.path.getmtime(path) > STATE_KEEP:
+        return 0
+    try:
+        with open(path, "rb") as f:
+            d = pickle.load(f)
+    except Exception:
+        return 0
+    for a in attrs:
+        if a in d and hasattr(obj, a):
+            setattr(obj, a, d[a])
+    return len(d.get("track") or {})
+
+
 def run():
     _lock = single_instance()
     cfg, db = load_cfg(), db_open("football")
@@ -4658,6 +4699,22 @@ def run():
     others = [SportScanner(k, db_open(k), tg) for k, v in SPORTS_ON.items() if v and k in on]
     print("Включено: " + ", ".join(ROUTE_NAMES[r] for r in SPORT_ROUTES if r in on))
     OTHERS[:] = others
+    persist = ([(sc, "fb", PERSIST["fb"])] if fb_on else []) + ([(tt, "tt", PERSIST["tt"])] if tt else []) \
+        + [(o, o.sport, PERSIST["other"]) for o in others]
+    restored = {name: state_load(obj, name, attrs) for obj, name, attrs in persist}
+    if any(restored.values()):
+        print("Продолжаю следить после перезапуска: " +
+              ", ".join(f"{ROUTE_NAMES.get(k, k)} — {v}" for k, v in restored.items() if v))
+
+    def save_all(*_):
+        for obj, name, attrs in persist:
+            state_save(obj, name, attrs)
+
+    def on_term(*_):
+        save_all()
+        sys.exit(0)
+    import signal
+    signal.signal(signal.SIGTERM, on_term)     # systemctl restart/stop — сначала сохраняемся
     if hl:
         print(f"Highlightly подключён, осталось запросов сегодня: {hl.left()}")
     if DOSSIER:
@@ -4666,7 +4723,7 @@ def run():
     tg.send("✅ Сканер запущен. Напишите мне «тт», «футбол» или имя игрока/команды — пришлю шансы.")
     tg.listen(lambda text: bot_answer(text, sc, tt))
     last_status, last_board, fails = 0, 0, 0
-    last_clean = 0
+    last_clean, last_save = 0, time.time()
     while True:
         t0 = time.time()
         try:
@@ -4691,6 +4748,9 @@ def run():
                 except Exception as e:
                     LOG.append(f"{datetime.now():%H:%M} ⚠️ {o.icon}: {e!r}"[:90])
             fails = 0
+            if time.time() - last_save > STATE_EVERY:
+                last_save = time.time()
+                save_all()
             try:
                 daily_send(cfg, tg, ([("fb", sc.db)] if fb_on else []) + ([("tt", tt.db)] if tt else [])
                            + [(o.sport, o.db) for o in others])
@@ -4713,6 +4773,7 @@ def run():
                 print(f"— {datetime.now():%H:%M:%S} live-футбол: {len(matches)}, настольный теннис: {ntt}, "
                       f"трафик: {feed.data_kb / 1024:.1f} МБ")
         except KeyboardInterrupt:
+            save_all()
             raise
         except Exception as e:
             fails += 1

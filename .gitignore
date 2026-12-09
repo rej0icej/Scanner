@@ -4,3 +4,5 @@ __pycache__/
 *_cfg.json
 *_probe.json
 fonbet_dump.json
+state_*.pkl
+state_*.pkl.tmp
