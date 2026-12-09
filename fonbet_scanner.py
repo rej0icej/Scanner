@@ -771,7 +771,14 @@ def tt_parse(e, misc, kids, line):
     if cur == (0, 0) and len(pairs) > len(done):      # текущий сет может быть последним в comment
         cur = pairs[-1]
     fs = line.factors.get(e["id"], {})
+    tline = tover = tunder = None
+    best = 99
+    for fo, fu in TOTAL_PAIRS:             # тотал очков матча (если Фонбет его даёт)
+        o, u = fs.get(fo), fs.get(fu)
+        if o and u and o.get("v") and u.get("v") and o.get("pt") is not None and abs(o["v"] - 1.9) < best:
+            best, tline, tover, tunder = abs(o["v"] - 1.9), str(o["pt"]), o["v"], u["v"]
     return {"id": e["id"], "t1": e.get("team1", "?"), "t2": e.get("team2", "?"), "s1": s1, "s2": s2,
+            "tline": tline, "tover": tover, "tunder": tunder,
             "done": done, "cur_no": cur_no, "cur": cur, "fin": bool(misc.get("fin")),
             "started": bool(done or any(cur) or s1 or s2)
                        or (misc.get("st1") != "notStarted" and "не начался" not in comment.lower()),
@@ -903,6 +910,60 @@ class SetHistory:
         return max(-TT_HIST_MAX_ADJ, min(TT_HIST_MAX_ADJ, adj)), why
 
 
+def tt_set_points(a, b, p, cap=60):
+    """Сет из счёта a:b: {всего очков в сете: вероятность} отдельно для победы 1-го и 2-го."""
+    w1, w2, states = {}, {}, {(a, b): 1.0}
+    while states:
+        new = {}
+        for (x, y), pr in states.items():
+            for (nx, ny), q in (((x + 1, y), p), ((x, y + 1), 1 - p)):
+                m, n = pr * q, nx + ny
+                if nx >= 11 and nx - ny >= 2:
+                    w1[n] = w1.get(n, 0) + m
+                elif ny >= 11 and ny - nx >= 2:
+                    w2[n] = w2.get(n, 0) + m
+                elif n < cap:
+                    new[(nx, ny)] = new.get((nx, ny), 0) + m
+        states = new
+    return w1, w2
+
+
+_FRESH = {}
+
+
+def tt_total_dist(t, p):
+    """Распределение тотала очков всего матча (сыгранные очки + модель на оставшиеся)."""
+    played = sum(a + b for a, b in t["done"])
+    c1, c2 = tt_set_points(*t["cur"], p)
+    key = round(p, 3)
+    if key not in _FRESH:
+        if len(_FRESH) > 500:
+            _FRESH.clear()
+        _FRESH[key] = tt_set_points(0, 0, p)
+    f1, f2 = _FRESH[key]
+    states = {}
+    for dist, st in ((c1, (t["s1"] + 1, t["s2"])), (c2, (t["s1"], t["s2"] + 1))):
+        d = states.setdefault(st, {})
+        for n, pr in dist.items():
+            d[n] = d.get(n, 0) + pr
+    final = {}
+    while states:
+        new = {}
+        for (sa, sb), d in states.items():
+            if sa >= 3 or sb >= 3:
+                for n, pr in d.items():
+                    final[n + played] = final.get(n + played, 0) + pr
+                continue
+            for fd, st in ((f1, (sa + 1, sb)), (f2, (sa, sb + 1))):
+                nd = new.setdefault(st, {})
+                for n, pr in d.items():
+                    for m, q in fd.items():
+                        if pr * q > 1e-7:
+                            nd[n + m] = nd.get(n + m, 0) + pr * q
+        states = new
+    return final
+
+
 def market_point_p(o1, o2):
     """Вероятность очка, при которой модель даёт тот же шанс на матч, что и кэфы (бисекция)."""
     if not (o1 and o2):
@@ -945,8 +1006,22 @@ def tt_prob_line(t):
     if pr.get("adj"):
         hist = (f"\nХод сетов: модель {'+' if pr['adj'] > 0 else '−'}{abs(pr['adj']) * 100:.0f} п.п. "
                 f"{t['t1']} (итог выше — вместе с кэфом Фонбета)")
-    return (f"Шанс взять {t['cur_no']}-й сет: {t['t1']} {pct(pr['set'])} · {t['t2']} {pct(1 - pr['set'])}\n"
-            f"Шанс выиграть матч: {t['t1']} {pct(pr['match'])} · {t['t2']} {pct(1 - pr['match'])}{note}{hist}")
+    fut = ""
+    for k, (pl, w, _) in (pr.get("future") or {}).items():
+        will = "" if pl > 0.995 else f" (будет с вер. {pct(pl)})"
+        fut += f"\n{k}-й сет{will}: {t['t1']} {pct(w)} · {t['t2']} {pct(1 - w)}"
+    sc = pr.get("scores") or {}
+    top = " · ".join(f"{k} {pct(v)}" for k, v in sorted(sc.items(), key=lambda kv: -kv[1])[:3])
+    tot = ""
+    if pr.get("total"):
+        T = pr["total"]
+        tot = (f"\nТотал очков матча: ждём ~{T['mean']:.0f}; ТБ {T['line']} — {pct(T['over'])}, "
+               f"ТМ — {pct(1 - T['over'])}")
+        if T["mkt"] is not None:
+            tot += f" (Фонбет: ТБ {t['tover']} / ТМ {t['tunder']} → рынок ТБ {pct(T['mkt'])})"
+    return (f"Шанс взять {t['cur_no']}-й сет: {t['t1']} {pct(pr['set'])} · {t['t2']} {pct(1 - pr['set'])}{fut}\n"
+            f"Шанс выиграть матч: {t['t1']} {pct(pr['match'])} · {t['t2']} {pct(1 - pr['match'])}{note}"
+            + (f"\nВероятный счёт: {top}" if top else "") + tot + hist)
 
 
 def tt_fc_line(t):
@@ -966,6 +1041,7 @@ class TTScanner:
         self.p0 = {}         # id -> сила игрока по кэфам до матча (считаем один раз)
         self.lows = {}       # (id, сет) -> минимальный шанс на сет у каждого игрока
         self.hist = SetHistory(db)
+        self.fut_cache, self.tot_cache = {}, {}
         self.adj = {}        # (id, сет) -> (поправка, объяснения, p с поправкой)
 
     def segments(self, line):
@@ -1075,13 +1151,84 @@ class TTScanner:
         p = (TT_PRIOR * p0 + pa) / (TT_PRIOR + pa + pb)
         adj, why, pc = self.set_adjust(t, p)
         cur = tt_set_prob(*t["cur"], pc)
-        match = tt_match_prob(t["s1"], t["s2"], cur, tt_set_prob(0, 0, p))
         so = t["sets_odds"].get(t["cur_no"])
         if so:
             cur = BLEND * cur + (1 - BLEND) * (1 / so[0]) / (1 / so[0] + 1 / so[1])
+        fut, scores = self.future(t, p, cur)
+        match = sum(v for k, v in scores.items() if k.startswith("3"))
         if t["p1"] and t["p2"]:
             match = BLEND * match + (1 - BLEND) * (1 / t["p1"]) / (1 / t["p1"] + 1 / t["p2"])
-        return {"set": cur, "match": match, "point": p, "known": t["id"] in self.p0, "adj": adj, "why": why}
+        tot = self.totals(t, p)
+        return {"set": cur, "match": match, "point": p, "known": t["id"] in self.p0, "adj": adj, "why": why,
+                "future": fut, "scores": scores, "total": tot}
+
+    def future(self, t, p, cur):
+        """Следующие сеты (3-й, пока идёт 2-й, и т.д.): шанс, что сет будет, и кто его возьмёт.
+        Учитывает ход сетов из своей базы (чередование, «2 через 2», камбэки) для каждого варианта развития."""
+        seq0 = "".join("1" if a > b else "2" for a, b in t["done"])
+        key = (t["id"], seq0, round(cur, 2), round(p, 3), self.hist.n // 20)
+        hit = self.fut_cache.get(t["id"])
+        if hit and hit[0] == key:
+            return hit[1], hit[2]
+        base = tt_set_prob(0, 0, p)
+        played, win1, raw1, scores = {}, {}, {}, {}
+
+        def rec(seq, prob):
+            n1, n2 = seq.count("1"), seq.count("2")
+            if n1 >= 3 or n2 >= 3:
+                k = f"{n1}:{n2}"
+                scores[k] = scores.get(k, 0) + prob
+                return
+            k = len(seq) + 1
+            if k == t["cur_no"]:
+                q = cur
+            else:
+                a, _ = self.hist.adjust(dict(t, done=[(11, 5) if c == "1" else (5, 11) for c in seq]), t["risky"])
+                q = max(0.03, min(0.97, base + a))
+                raw1[k] = raw1.get(k, 0) + prob * q      # только модель (для VALUE — там рынок смешивается сам)
+                so = t["sets_odds"].get(k)
+                if so and len(seq) == len(seq0) + 1:     # ближайший следующий сет — есть кэф Фонбета
+                    q = BLEND * q + (1 - BLEND) * (1 / so[0]) / (1 / so[0] + 1 / so[1])
+                played[k] = played.get(k, 0) + prob
+                win1[k] = win1.get(k, 0) + prob * q
+            rec(seq + "1", prob * q)
+            rec(seq + "2", prob * (1 - q))
+
+        rec(seq0, 1.0)
+        fut = {k: (played[k], win1[k] / played[k], raw1[k] / played[k]) for k in sorted(played) if played[k] > 0.001}
+        if len(self.fut_cache) > 2000:
+            self.fut_cache.clear()
+        self.fut_cache[t["id"]] = (key, fut, scores)
+        return fut, scores
+
+    def totals(self, t, p):
+        """Тотал очков матча: ожидание, линия и шанс ТБ (свой расчёт + сравнение с линией Фонбета)."""
+        key = (tuple(t["done"]), t["cur"], round(p, 3), t.get("tline"))
+        hit = self.tot_cache.get(t["id"])
+        if hit and hit[0] == key:
+            return hit[1]
+        dist = tt_total_dist(t, p)
+        z = sum(dist.values()) or 1
+        mean = sum(n * v for n, v in dist.items()) / z
+        acc, med = 0.0, round(mean)
+        for n in sorted(dist):
+            acc += dist[n] / z
+            if acc >= 0.5:
+                med = n
+                break
+        try:
+            L = float(t["tline"]) if t.get("tline") else med - 0.5
+        except ValueError:
+            L = med - 0.5
+        over = sum(v for n, v in dist.items() if n > L) / z
+        mk = None
+        if t.get("tline") and t.get("tover") and t.get("tunder"):
+            mk = (1 / t["tover"]) / (1 / t["tover"] + 1 / t["tunder"])
+        res = {"mean": mean, "line": L, "over": over, "mkt": mk}
+        if len(self.tot_cache) > 2000:
+            self.tot_cache.clear()
+        self.tot_cache[t["id"]] = (key, res)
+        return res
 
     def set_adjust(self, t, p):
         """Поправка на ход сетов — считаем один раз в начале сета и держим до его конца."""
@@ -1197,6 +1344,9 @@ class TTScanner:
         p = (TT_PRIOR * p0 + pa) / (TT_PRIOR + pa + pb)
         cur = tt_set_prob(*t["cur"], self.set_adjust(t, p)[2])
         fresh = tt_set_prob(0, 0, p)
+        nxt = ((t.get("pr") or {}).get("future") or {}).get(t["cur_no"] + 1)
+        if nxt:
+            fresh = nxt[2]        # следующий сет — модель с учётом хода сетов из базы (без кэфа)
         return {"p": p, "p0": p0, "cur": cur, "next": fresh, "match": tt_match_prob(t["s1"], t["s2"], cur, fresh)}
 
     def value(self, t):
@@ -1213,6 +1363,9 @@ class TTScanner:
             cands.append((f"ТТ Сет{nxt}", str(nxt), *t["sets_odds"][nxt], mdl["next"]))
         if not t.get("p1_open"):
             return      # не видели кэфы до начала матча — не с чем сравнивать силу игроков
+        T = (t.get("pr") or {}).get("total")
+        if T and T["mkt"] is not None and t.get("tline") and str(T["line"]) == str(float(t["tline"])):
+            self.total_value(t, T)
         for market, setno, o1, o2, pm in cands:
             mk1 = (1 / o1) / (1 / o1 + 1 / o2)
             for sel, odd, pmod, pmkt, name in (("П1", o1, pm, mk1, t["t1"]), ("П2", o2, 1 - pm, 1 - mk1, t["t2"])):
@@ -1235,6 +1388,39 @@ class TTScanner:
                               f"EV +{ev:.0f}% · ставка {stake} · брать от {round((1 + TT_EV_MIN / 100) / p, 2)}",
                               (t["id"], market, sel))
 
+    def total_value(self, t, T):
+        for sel, odd, pmod, pmkt in (("ТБ", t["tover"], T["over"], T["mkt"]),
+                                     ("ТМ", t["tunder"], 1 - T["over"], 1 - T["mkt"])):
+            p = BLEND * pmod + (1 - BLEND) * pmkt
+            ev = (p * odd - 1) * 100
+            if ev < TT_EV_MIN or not (TT_ODDS[0] <= odd <= TT_ODDS[1]):
+                continue
+            stake = round(BANK * min(MAX_STAKE, max(0.0, (p * odd - 1) / (odd - 1) * KELLY_FRAC)))
+            if t["risky"]:
+                stake = round(stake / 2)
+            cur = self.db.execute("INSERT OR IGNORE INTO bets VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                  (time.time(), t["id"], f"🏓 {t['t1']} - {t['t2']}", "ТТ Тотал", sel, t["tline"],
+                                   odd, round(p, 4), round(ev, 1), stake, t["cur_no"], t["s1"], t["s2"],
+                                   odd, None, None, None, None))
+            if cur.rowcount:
+                self.send(t, "VALUE", f"{sel} {t['tline']} очков за матч @ {odd}\n"
+                          f"вероятность {pct(p)} (модель {pct(pmod)}, рынок {pct(pmkt)}); ждём ~{T['mean']:.0f} очков\n"
+                          f"EV +{ev:.0f}% · ставка {stake} · брать от {round((1 + TT_EV_MIN / 100) / p, 2)}",
+                          (t["id"], "total", sel))
+
+    def settle_total(self, t):
+        if max(t["s1"], t["s2"]) < 3 or len(t["done"]) != t["s1"] + t["s2"]:
+            return
+        total = sum(a + b for a, b in t["done"])
+        rows = self.db.execute("SELECT rowid, sel, line, odd, stake FROM bets WHERE id=? AND market='ТТ Тотал' "
+                               "AND result IS NULL", (t["id"],)).fetchall()
+        for rowid, sel, ln, odd, stake in rows:
+            win = (total > float(ln)) == (sel == "ТБ")
+            pnl = stake * (odd - 1) if win else -stake
+            self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
+                            (t["s1"], t["s2"], "WIN" if win else "LOSE", round(pnl, 2), rowid))
+            self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({sel} {ln}, было {total}): {pnl:+.0f}")
+
     def _settle(self, t, market, winner1):
         rows = self.db.execute("SELECT rowid, sel, odd, stake FROM bets WHERE id=? AND market=? AND result IS NULL",
                                (t["id"], market)).fetchall()
@@ -1251,13 +1437,17 @@ class TTScanner:
                 self._settle(t, f"ТТ Сет{i}", a > b)
         if t["fin"] and not prev["fin"]:
             self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
+            self.settle_total(t)
             self.hist.add(t, t.get("risky", False), t.get("league", ""))
 
     def settle_match(self, t):
         if t["s1"] != t["s2"] and max(t["s1"], t["s2"]) >= 3:
             self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
+        self.settle_total(t)
         self.hist.add(t, t.get("risky", False), t.get("league", ""))
         self.p0.pop(t["id"], None)
+        self.fut_cache.pop(t["id"], None)
+        self.tot_cache.pop(t["id"], None)
 
 
 # ---------------------- сигналы ----------------------
@@ -1522,7 +1712,11 @@ def tt_view(tt, limit=12, query=None):
     for t in ts[:limit]:
         pr = t["pr"]
         out.append(f"{short(t['t1'], 11)}–{short(t['t2'], 11)} {t['s1']}:{t['s2']} | {t['cur'][0]}:{t['cur'][1]}")
-        out.append(f"   сет {pct(pr['set'])}/{pct(1 - pr['set'])} · матч {pct(pr['match'])}/{pct(1 - pr['match'])}"
+        nx = (pr.get("future") or {}).get(t["cur_no"] + 1)
+        out.append(f"   сет {pct(pr['set'])}/{pct(1 - pr['set'])}"
+                   + (f" · след. {pct(nx[1])}" if nx else "")
+                   + f" · матч {pct(pr['match'])}"
+                   + (f" · тотал ~{pr['total']['mean']:.0f}" if pr.get("total") else "")
                    + ("" if pr["known"] else " ~"))
     return out, len(ts)
 
