@@ -77,7 +77,8 @@ TENNIS_ONLY = ("atp", "wta", "challenger", "челлендж", "атп", "вта
 TENNIS_SKIP = ("itf", "итф", "utr", "exhibition", "выставоч")
 ROUTE_NAMES = {"fb": "⚽ футбол", "tt": "🏓 настольный теннис", "hockey": "🏒 хоккей", "tennis": "🎾 большой теннис",
                "hot": "🔥 только важное (копия)"}
-SPORT_ROUTES = ("fb", "tt", "hockey", "tennis")   # у каждого может быть свой бот
+SPORT_ROUTES = ("fb", "tt", "hockey", "tennis")
+BOT_ROUTES = SPORT_ROUTES + ("hot",)              # у каждого может быть свой бот (hot — копии важного 🔥)
 ROUTE_CMDS = {"/football": "fb", "/tt": "tt", "/hockey": "hockey", "/tennis": "tennis", "/hot": "hot"}
 TT_TG_KINDS = None        # None = в Telegram всё; можно ограничить, напр. {"VALUE", "ПРОГНОЗ"}
 HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
@@ -576,12 +577,12 @@ class Telegram:
 
 class TGRouter:
     """Несколько ботов: cfg["bots"] = {"fb": токен, "tt": токен, ...}. Без своего бота — основной."""
-    ICON = {"fb": "⚽", "tt": "🏓", "hockey": "🏒", "tennis": "🎾"}
+    ICON = {"fb": "⚽", "tt": "🏓", "hockey": "🏒", "tennis": "🎾", "hot": "🔥"}
 
     def __init__(self, cfg):
         self.cfg = cfg
-        own = {r: t for r, t in (cfg.get("bots") or {}).items() if t and t != TG_TOKEN and r in SPORT_ROUTES}
-        self.main = Telegram(cfg, TG_TOKEN, routes=(set(ROUTE_NAMES) - set(own)) | {"hot"})
+        own = {r: t for r, t in (cfg.get("bots") or {}).items() if t and t != TG_TOKEN and r in BOT_ROUTES}
+        self.main = Telegram(cfg, TG_TOKEN, routes=set(ROUTE_NAMES) - set(own))
         self.bots, by_tok = [self.main], {}
         for r, t in own.items():
             by_tok.setdefault(t, []).append(r)
@@ -610,8 +611,9 @@ class TGRouter:
         chats = self.cfg.get("chats") or {}
         hot = chats.get("hot")
         tgt = chat or chats.get(route) or self.cfg.get("chat_id")
-        if hot and hot != tgt and text.startswith("🔥") and self.main.ok:
-            self.main.send(text, "hot", hot)
+        hb = self.bot("hot")
+        if hot and hot != tgt and text.startswith("🔥") and hb.ok:
+            hb.send(text, "hot", hot)
 
     def chat_id(self):
         return self.main.chat_id() if self.main.ok else next((b.chat_id() for b in self.bots if b.ok), None)
@@ -2785,7 +2787,7 @@ def setup():
             print(f"{C['y']}Это не похоже на токен бота (вид 123456:ABC...). Не сохраняю.{C['x']}")
     bots = cfg.setdefault("bots", {})
     print("\nОтдельный бот для каждого вида спорта (Enter — оставить как есть; «-» — убрать, слать основным):")
-    for r in SPORT_ROUTES:
+    for r in BOT_ROUTES:
         t = input(f"  Бот для «{ROUTE_NAMES[r]}»{' (задан)' if bots.get(r) else ''}: ").strip()
         if t == "-":
             bots.pop(r, None)
@@ -2919,7 +2921,7 @@ def tg_check():
     print(f"Чат (ваш личный): {cfg.get('chat_id') or 'ещё не известен'}")
     bots = [("основной", TG_TOKEN, None)]
     for r, t in (cfg.get("bots") or {}).items():
-        if t and t != TG_TOKEN and r in SPORT_ROUTES:
+        if t and t != TG_TOKEN and r in BOT_ROUTES:
             bots.append((ROUTE_NAMES[r], t, r))
     chats = cfg.get("chats") or {}
     for nm, tok, r in bots:
@@ -2952,7 +2954,7 @@ def tg_check():
             print(f"{C['y']}Напишите этому боту любое сообщение и повторите: python3 fonbet_scanner.py tg{C['x']}")
             continue
         targets = [("личный чат", cfg["chat_id"])]
-        for rr in ([r] if r else [x for x in SPORT_ROUTES if x not in (cfg.get("bots") or {})] + ["hot"]):
+        for rr in ([r] if r else [x for x in BOT_ROUTES if x not in (cfg.get("bots") or {})]):
             if chats.get(rr):
                 targets.append((f"группа «{ROUTE_NAMES.get(rr, '🔥 важное')}»", chats[rr]))
         for where, cid in targets:
