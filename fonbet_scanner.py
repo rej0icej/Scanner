@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-LIVE-сканер v6: линия Фонбета каждую секунду + статистика Highlightly (xG, удары) + value-модель.
+LIVE-сканер v7: линия Фонбета без перерыва (непрерывно) + статистика Highlightly (xG, удары) + value-модель.
 Без платных API и лимитов. Только стандартный Python 3 (a-Shell на iOS, Termux, ПК).
 
   python3 fonbet_scanner.py setup    — ввести токен Telegram и ключ Highlightly (один раз)
@@ -21,13 +21,14 @@ VALUE (модель по xG Highlightly считает, что кэф Фонбе
 Вероятности: футбол — кто забьёт следующий гол и гол за 10 мин; теннис — шанс взять сет и матч.
 Живое табло на экране; в Telegram боту можно написать «тт», «футбол» или имя команды/игрока.
 """
-import difflib, math, gzip, json, os, queue, re, sqlite3, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import difflib, http.client, math, gzip, json, os, queue, re, sqlite3, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from collections import deque
 from datetime import datetime, timezone
 
 # ======================= НАСТРОЙКИ =======================
 TG_TOKEN = ""            # токен бота от @BotFather (см. инструкцию). Пусто = без Telegram
-INTERVAL = 1             # секунд между обновлениями (футбол и настольный теннис)
+INTERVAL = 0             # 0 = без перерыва: следующий запрос сразу после разбора предыдущего
+IDLE_GAP = 0.2           # пауза, только если у Фонбета не было ничего нового (чтобы не забанили IP)
 FULL_EVERY = 900         # раз в N секунд скачивать линию целиком (остальное — только изменения)
 LEAGUE_FILTER = []       # части названий лиг, напр. ["Англия", "Испания"]; пусто = все
 SKIP_WORDS = ["кибер", "esports", "fifa", "симуляция"]  # такие «лиги» пропускаем
@@ -55,7 +56,7 @@ KELLY_FRAC, MAX_STAKE = 0.25, 0.02
 
 # --- Вероятности и «наблюдение как человек» ---
 BOARD = True             # живое табло на экране (обновляется само); False — просто лента сигналов
-BOARD_EVERY = 3          # перерисовывать табло раз в N секунд
+BOARD_EVERY = 1          # перерисовывать табло раз в N секунд
 SHIFT_PP, SHIFT_WINDOW = 15, 300     # ПЕРЕВЕС: шанс забить следующий гол вырос на 15 п.п. за 5 мин без гола
 GOAL_ALERT = 0.40        # ГОЛ НАЗРЕВАЕТ (обученный): шанс гола за 10 мин >= 40% ...
 GOAL_EDGE = 0.07         # ... и выше, чем у букмекера, на 7 п.п.
@@ -195,6 +196,31 @@ class Feed:
         self.hosts = discover_hosts()
         self.hi, self.pi = 0, 0
         self.version, self.last_full, self.data_kb = 0, 0, 0.0
+        self.changed, self.conn, self.conn_host, self.rps, self._n, self._t = True, None, None, 0.0, 0, time.time()
+
+    def get(self, host, path):
+        """Постоянное соединение (без нового TLS на каждый запрос) — быстрее при работе без перерыва."""
+        try:
+            if self.conn is None or self.conn_host != host:
+                if self.conn:
+                    self.conn.close()
+                self.conn = http.client.HTTPSConnection(host.split("://", 1)[-1], timeout=15)
+                self.conn_host = host
+            self.conn.request("GET", path, headers={
+                "User-Agent": UA, "Accept": "application/json, text/plain, */*", "Accept-Encoding": "gzip",
+                "Referer": "https://www.fonbet.ru/", "Origin": "https://www.fonbet.ru", "Connection": "keep-alive"})
+            r = self.conn.getresponse()
+            raw = r.read()
+            if r.status != 200:
+                raise RuntimeError(f"HTTP {r.status}")
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            return raw.decode("utf-8", "replace")
+        except Exception:
+            if self.conn:
+                self.conn.close()
+            self.conn = None
+            return http_get(host + path)      # запасной путь
 
     def fetch(self):
         full = self.version == 0 or time.time() - self.last_full > FULL_EVERY
@@ -202,12 +228,17 @@ class Feed:
         for _ in range(len(self.hosts) * len(self.PATHS)):
             url = self.hosts[self.hi] + self.PATHS[self.pi].format(v=v)
             try:
-                txt = http_get(url)
+                txt = self.get(self.hosts[self.hi], self.PATHS[self.pi].format(v=v))
                 d = json.loads(txt)
                 self.data_kb += len(txt) / 1024
                 if full:
                     self.last_full = time.time()
-                self.version = d.get("packetVersion") or self.version
+                newv = d.get("packetVersion") or self.version
+                self.changed = full or newv != self.version
+                self.version = newv
+                self._n += 1
+                if time.time() - self._t >= 10:
+                    self.rps, self._n, self._t = self._n / (time.time() - self._t), 0, time.time()
                 return d, full
             except Exception as e:
                 last = e
@@ -2109,7 +2140,7 @@ def tt_view(tt, limit=12, query=None):
 
 
 def render_board(sc, tt, feed):
-    lines = [f"{C['B']}{datetime.now():%H:%M:%S}  трафик {feed.data_kb / 1024:.0f} МБ{C['x']}  "
+    lines = [f"{C['B']}{datetime.now():%H:%M:%S}  {getattr(feed, "rps", 0):.1f} обн/с  {feed.data_kb / 1024:.0f} МБ{C['x']}  "
              + (TG_REF[0].status() if TG_REF else "")]
     fb, nfb = fb_view(sc, 6)
     lines.append(f"{C['g']}{C['B']}⚽ Футбол: {nfb} live — вероятности{C['x']}")
@@ -2178,7 +2209,7 @@ def run():
     tt = TTScanner(db, tg) if TT_ON else None
     if hl:
         print(f"Highlightly подключён, осталось запросов сегодня: {hl.left()}")
-    print(f"{C['B']}Сканер Фонбета запущен. Обновление каждые {INTERVAL} с. Ctrl+C — выход.{C['x']}")
+    print(f"{C['B']}Сканер Фонбета запущен. Обновление {"без перерыва" if INTERVAL == 0 else f"каждые {INTERVAL} с"}. Ctrl+C — выход.{C['x']}")
     tg.send("✅ Сканер запущен. Напишите мне «тт», «футбол» или имя игрока/команды — пришлю шансы.")
     tg.listen(lambda text: bot_answer(text, sc, tt))
     last_status, last_board, fails = 0, 0, 0
@@ -2218,7 +2249,10 @@ def run():
                 tg.send(f"⚠️ Сканер: Фонбет не отвечает ({e})")
             time.sleep(wait)
             continue
-        time.sleep(max(0, INTERVAL - (time.time() - t0)))
+        if INTERVAL > 0:
+            time.sleep(max(0, INTERVAL - (time.time() - t0)))
+        elif not feed.changed:
+            time.sleep(IDLE_GAP)
 
 
 def test():
