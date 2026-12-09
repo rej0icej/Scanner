@@ -74,6 +74,10 @@ TT_RUN = 5               # СЕРИЯ: столько очков подряд
 SPORTS_ON = {"hockey": True, "tennis": True}   # хоккей и большой теннис (бета)
 # Большой теннис: только эти турниры (все покрытия, одиночки и пары). Пусто () — все турниры.
 TENNIS_ONLY = ("atp", "wta", "challenger", "челлендж", "атп", "вта")
+HOT_DROP_HOCKEY = 20      # 🔥 хоккей: кэф на победу упал на 20%+ без гола
+HOT_DROP_TENNIS = 25      # 🔥 большой теннис: кэф упал на 25%+ без смены счёта по сетам
+HOCKEY_BREW = 1.3         # 🔥 хоккей ГОЛ НАЗРЕВАЕТ: темп голов по кэфам вырос в 1.3 раза за 5 мин без гола
+TENNIS_UPSET = 2.2        # 🔥 большой теннис: сет взял игрок, у которого кэф на матч был ≥ 2.2
 TENNIS_SKIP = ("itf", "итф", "utr", "exhibition", "выставоч")
 ROUTE_NAMES = {"fb": "⚽ футбол", "tt": "🏓 настольный теннис", "hockey": "🏒 хоккей", "tennis": "🎾 большой теннис",
                "hot": "🔥 только важное (копия)"}
@@ -2083,8 +2087,14 @@ class SportScanner:
                     who = m["t1"] if m["s1"] > prev["s1"] else m["t2"]
                     self.send(m, "ГОЛ", f"Забил: {who}", (mid, "goal", m["s1"], m["s2"]))
                 else:
-                    who = m["t1"] if m["s1"] > prev["s1"] else m["t2"]
-                    self.send(m, "СЕТ", f"Сет взял {who}", (mid, "set", m["s1"], m["s2"]))
+                    home = m["s1"] > prev["s1"]
+                    who = m["t1"] if home else m["t2"]
+                    was = prev["p1"] if home else prev["p2"]
+                    lead = (m["s1"] - m["s2"]) if home else (m["s2"] - m["s1"])
+                    upset = bool(was and was >= TENNIS_UPSET)
+                    note = (f"\nАутсайдер берёт сет: кэф на него перед этим был {was:.2f}"
+                            + (" — счёт по сетам сравнялся, возможен перелом матча" if lead == 0 else "")) if upset else ""
+                    self.send(m, "СЕТ", f"Сет взял {who}{note}", (mid, "set", m["s1"], m["s2"]), hot=upset)
                     if not m["fin"]:
                         self.fc(m, f"set{m['s1'] + m['s2'] + 1}", f"Начинается {m['s1'] + m['s2'] + 1}-й сет")
                 h.clear()
@@ -2100,8 +2110,24 @@ class SportScanner:
                     lim = ODDS_DROP if self.sport == "hockey" else 15
                     if a and b and ODDS_RANGE[0] <= b <= ODDS_RANGE[1] and (a - b) / a * 100 >= lim:
                         why = "давление" if self.sport == "hockey" else "скорее всего брейк или перелом в сете"
-                        self.send(m, "КЭФ", f"Кэф на {name}: {a:.2f} → {b:.2f} (−{(a - b) / a * 100:.0f}%) "
-                                  f"за {round((now - ts_old) / 60)} мин без смены счёта — {why}", (mid, "odds", side))
+                        drop = (a - b) / a * 100
+                        big = drop >= (HOT_DROP_HOCKEY if self.sport == "hockey" else HOT_DROP_TENNIS)
+                        self.send(m, "КЭФ", f"Кэф на {name}: {a:.2f} → {b:.2f} (−{drop:.0f}%) "
+                                  f"за {round((now - ts_old) / 60)} мин без смены счёта — {why}"
+                                  + (" (очень сильное движение)" if big else ""), (mid, "odds", side, big), hot=big)
+            # хоккей: ГОЛ НАЗРЕВАЕТ — темп голов по линии растёт без гола
+            if self.sport == "hockey" and m["minute"] is not None and not m["stopped"] and m["minute"] < 58:
+                pr = fb_probs(m, full=60)
+                if pr:
+                    m["rate"] = pr["lam"] / max(1.0, 60 - m["minute"])
+                    if old and old.get("rate") and now - ts_old >= ODDS_WINDOW * 0.6:
+                        ratio = m["rate"] / old["rate"]
+                        g5 = 1 - math.exp(-m["rate"] * 5)
+                        if ratio >= HOCKEY_BREW and g5 >= 0.25:
+                            self.send(m, "ГОЛ НАЗРЕВАЕТ",
+                                      f"Темп голов по кэфам вырос в {ratio:.1f} раза за {round((now - ts_old) / 60)} мин "
+                                      f"без гола\nГол за 5 мин: {pct(g5)} · за 10 мин: {pct(1 - math.exp(-m['rate'] * 10))}",
+                                      (mid, "brew"), hot=True)
             # хоккей: прогноз в перерывах и на 10/30/50-й минуте
             if self.sport == "hockey" and m["minute"] is not None:
                 if m["stopped"] and m["minute"] >= 19:
