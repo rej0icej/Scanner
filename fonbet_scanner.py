@@ -1428,6 +1428,9 @@ def tt_match_prob(sa, sb, cur_set_p, set_p, need=3):
 SET_RE = re.compile(r"(\d+)-(\d+)")
 
 
+TT_BO7_LEAGUES = ("олимп", "чемпионат мира", "wtt champions", "wtt cup finals", "wtt finals", "grand smash")
+
+
 def tt_parse(e, misc, kids, line):
     """-> dict матча: сеты, очки законченных сетов, текущий сет, кэфы матча/сетов."""
     comment = str(misc.get("comment", ""))
@@ -1459,8 +1462,13 @@ def tt_parse(e, misc, kids, line):
         o, u = fs.get(fo), fs.get(fu)
         if o and u and o.get("v") and u.get("v") and o.get("pt") is not None and abs(o["v"] - 1.9) < best:
             best, tline, tover, tunder = abs(o["v"] - 1.9), str(o["pt"]), o["v"], u["v"]
+    # до 4 побед (7 сетов): Фонбет даёт рынок 6-го/7-го сета, или сыграно больше 5 сетов,
+    # или у кого-то уже 3 сета, а матч идёт дальше (есть очки в следующем сете / рынок на него)
+    bo7 = (cur_no >= 6 or any(k >= 6 for k in sets_odds)
+           or (max(s1, s2) >= 3 and (any(cur) or cur_no in sets_odds) and not misc.get("fin"))
+           or bool(re.search(r"до 4|7 сет|best of 7|bo7", (comment + " " + str(e.get("name", ""))).lower())))
     return {"id": e["id"], "t1": e.get("team1", "?"), "t2": e.get("team2", "?"), "s1": s1, "s2": s2,
-            "tline": tline, "tover": tover, "tunder": tunder,
+            "need": 4 if bo7 else 3, "tline": tline, "tover": tover, "tunder": tunder,
             "done": done, "cur_no": cur_no, "cur": cur, "fin": bool(misc.get("fin")),
             "started": bool(done or any(cur) or s1 or s2)
                        or (misc.get("st1") != "notStarted" and "не начался" not in comment.lower()),
@@ -1672,7 +1680,7 @@ def tt_total_dist(t, p):
     while states:
         new = {}
         for (sa, sb), d in states.items():
-            if sa >= 3 or sb >= 3:
+            if sa >= t.get("need", 3) or sb >= t.get("need", 3):
                 for n, pr in d.items():
                     final[n + played] = final.get(n + played, 0) + pr
                 continue
@@ -2069,6 +2077,10 @@ class TTScanner:
             t["risky"] = any(w in t["league"].lower() for w in TT_RISKY)
             seen.add(t["id"])
             prev = self.last.get(t["id"])
+            if prev and prev.get("need") == 4:
+                t["need"] = 4                       # раз узнали, что матч до 4 побед, — так и считаем до конца
+            if any(w in t["league"].lower() for w in TT_BO7_LEAGUES):
+                t["need"] = 4
             if prev and prev.get("p1_open"):
                 t["p1_open"], t["p2_open"] = prev["p1_open"], prev["p2_open"]
             elif t["p1"] and t["p2"] and (not t["started"] or not (t["done"] or any(t["cur"]))):
@@ -2140,7 +2152,7 @@ class TTScanner:
         raw = cur
         cur, cbwhy = self.cb_adjust(t, cur)
         fut, scores = self.future(t, p, cur)
-        match_raw = sum(v for k, v in scores.items() if k.startswith("3"))
+        match_raw = sum(v for k, v in scores.items() if int(k.split(":")[0]) >= t.get("need", 3))
         mk = (1 / t["p1"]) / (1 / t["p1"] + 1 / t["p2"]) if t["p1"] and t["p2"] else None
         match = self.learn.combine("match", match_raw, mk)
         tot = self.totals(t, p)
@@ -2161,7 +2173,7 @@ class TTScanner:
 
         def rec(seq, prob):
             n1, n2 = seq.count("1"), seq.count("2")
-            if n1 >= 3 or n2 >= 3:
+            if n1 >= t.get("need", 3) or n2 >= t.get("need", 3):
                 k = f"{n1}:{n2}"
                 scores[k] = scores.get(k, 0) + prob
                 return
@@ -2189,7 +2201,7 @@ class TTScanner:
 
     def totals(self, t, p):
         """Тотал очков матча: ожидание, линия и шанс ТБ (свой расчёт + сравнение с линией Фонбета)."""
-        sh = self.learn.tbias(t.get("risky")) * (1 - len(t["done"]) / 5)   # чем ближе конец — тем меньше
+        sh = self.learn.tbias(t.get("risky")) * max(0.0, 1 - len(t["done"]) / (2 * t.get("need", 3) - 1))   # чем ближе конец — тем меньше
         key = (tuple(t["done"]), t["cur"], round(p, 3), t.get("tline"), round(sh, 1))
         hit = self.tot_cache.get(t["id"])
         if hit and hit[0] == key:
@@ -2462,7 +2474,7 @@ class TTScanner:
         nxt = ((t.get("pr") or {}).get("future") or {}).get(t["cur_no"] + 1)
         if nxt:
             fresh = nxt[2]        # следующий сет — модель с учётом хода сетов из базы (без кэфа)
-        return {"p": p, "p0": p0, "cur": cur, "next": fresh, "match": tt_match_prob(t["s1"], t["s2"], cur, fresh)}
+        return {"p": p, "p0": p0, "cur": cur, "next": fresh, "match": tt_match_prob(t["s1"], t["s2"], cur, fresh, t.get("need", 3))}
 
     def value(self, t):
         mdl = self.model(t)
@@ -2570,7 +2582,7 @@ class TTScanner:
                              f"Решение было: {was} → {'✅ зашло' if win else '❌ не зашло'}", route="tt")
 
     def learn_resolve(self, t):
-        if t["s1"] != t["s2"] and max(t["s1"], t["s2"]) >= 3:
+        if t["s1"] != t["s2"] and max(t["s1"], t["s2"]) >= t.get("need", 3):
             self.learn.resolve(t["id"], "match", 1 if t["s1"] > t["s2"] else 0)
             if len(t["done"]) == t["s1"] + t["s2"]:
                 self.learn.resolve(t["id"], "total", sum(a + b for a, b in t["done"]))
@@ -2647,7 +2659,7 @@ class TTScanner:
     def settle_match(self, t):
         self.track_final(t)
         self.learn_resolve(t)
-        if t["s1"] != t["s2"] and max(t["s1"], t["s2"]) >= 3:
+        if t["s1"] != t["s2"] and max(t["s1"], t["s2"]) >= t.get("need", 3):
             self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
         self.settle_total(t)
         self.hist.add(t, t.get("risky", False), t.get("league", ""))
