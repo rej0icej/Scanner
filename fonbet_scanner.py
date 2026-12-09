@@ -84,7 +84,16 @@ ROUTE_NAMES = {"fb": "⚽ футбол", "tt": "🏓 настольный тен
 SPORT_ROUTES = ("fb", "tt", "hockey", "tennis")
 BOT_ROUTES = SPORT_ROUTES + ("hot",)              # у каждого может быть свой бот (hot — копии важного 🔥)
 ROUTE_CMDS = {"/football": "fb", "/tt": "tt", "/hockey": "hockey", "/tennis": "tennis", "/hot": "hot"}
-TT_TG_KINDS = None        # None = в Telegram всё; можно ограничить, напр. {"VALUE", "ПРОГНОЗ"}
+# В Telegram по настольному теннису — только весомое: прогноз ПЕРЕД сетом (кто возьмёт следующий сет, матч,
+# тотал очков), прогноз до начала, высокий шанс камбэка, VALUE и отчёт обучения. Ход текущего сета — только табло.
+TT_TG_KINDS = {"ПРОГНОЗ", "ВОЗМОЖЕН ПЕРЕЛОМ", "VALUE", "ОБУЧЕНИЕ"}
+TT_CB_SEND_MIN = 0.35     # ВОЗМОЖЕН ПЕРЕЛОМ — только если шанс отстающего отыграть сет ≥ 35%
+LEARN_MIN = 150           # самообучение включается, когда в базе столько проверенных прогнозов
+LEARN_EVERY = 1800        # переобучение раз в 30 мин
+LEARN_REPORT = 6 * 3600   # отчёт «📚 ОБУЧЕНИЕ» в Telegram раз в 6 часов
+VALUE_MUTE_N, VALUE_MUTE_ROI = 40, -5   # VALUE-рынок в минусе (ROI < −5% после 40 ставок) — молчит в Telegram,
+                                        # но продолжает ставить «на бумаге»; вернётся, когда выйдет в плюс
+LEARN_L2 = 0.02           # осторожность обучения (тянет веса к «модель и рынок пополам»)
 HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
 FORECASTS = "all"        # прогнозы в Telegram: "all" — все, "hot" — только с 🔥, "off" — не слать
 FB_PRE_WINDOW = 1800     # футбол: прогноз до начала для матчей в ближайшие 30 мин
@@ -94,9 +103,11 @@ TT_PRE_WINDOW = 1800     # прогноз до начала: матчи, кот�
 TT_PRE_SEND = 600        # слать ПРОГНОЗ в Telegram за 10 мин до начала (только если расходимся с рынком)
 TT_PRE_EDGE = 0.08       # ...на 8 п.п. и больше по шансу на матч
 TT_ELO_K, TT_ELO_MIN, TT_ELO_W = 12, 30, 60   # рейтинг игроков по своей базе: шаг, мин. сетов, «вес»
-TT_CB_K = 8              # камбэки: «вес» модели против статистики (в ожидаемых победах)
+TT_CB_K = 25             # камбэки: «вес» модели против статистики (в ожидаемых победах) — защита от случайностей
+TT_CB_MIN_N = 20         # камбэки игрока учитываем, только если у него в базе от 20 таких сетов
 TT_CB_EARLY = 0.08       # ВОЗМОЖЕН ПЕРЕЛОМ: статистика поднимает шанс отстающего на 8 п.п. и больше
 TT_CB_MAX_PTS = 7        # ...и в сете ещё не больше 7 очков у лидера (заранее, а не в концовке)
+TT_CB_CHECK = 4          # статистика камбэков: шанс фиксируем в момент, когда у лидера 4 очка (честная точка)
 TT_HIST_K = 40           # ход сетов: «вес» модели против статистики базы (больше = осторожнее)
 TT_HIST_MIN = 25         # учитывать закономерность, только если в базе столько похожих случаев
 TT_HIST_MAX_ADJ = 0.15   # ход сетов меняет шанс на сет не больше чем на 15 п.п.
@@ -381,7 +392,7 @@ def db_open(name="football"):
         sot1 INT, sot2 INT, sh1 INT, sh2 INT, c1 INT, c2 INT, bc1 INT, bc2 INT);
     CREATE TABLE IF NOT EXISTS tt_hist(id INTEGER PRIMARY KEY, ts REAL, league TEXT, risky INT,
         t1 TEXT, t2 TEXT, seq TEXT, sets TEXT);
-    CREATE TABLE IF NOT EXISTS tt_cb(ts REAL, id INT, setno INT, risky INT, player TEXT, opp TEXT,
+    CREATE TABLE IF NOT EXISTS tt_cb2(ts REAL, id INT, setno INT, risky INT, player TEXT, opp TEXT,
         minp REAL, won INT);
     CREATE TABLE IF NOT EXISTS fb_obs(ts REAL, id INT, minute INT, s1 INT, s2 INT, g10 REAL, rate REAL,
         corners REAL, odrop REAL, rc INT, goal10 INT);
@@ -1164,7 +1175,7 @@ class SetHistory:
         for risky, t1, t2, seq in db.execute("SELECT risky, t1, t2, seq FROM tt_hist ORDER BY ts"):
             self._count(bool(risky), t1, t2, seq)
         self.cb_glob, self.cb_pl, self.cb_blown = {}, {}, {}
-        for risky, player, opp, minp, won in db.execute("SELECT risky, player, opp, minp, won FROM tt_cb"):
+        for risky, player, opp, minp, won in db.execute("SELECT risky, player, opp, minp, won FROM tt_cb2"):
             self._cb(bool(risky), player, opp, minp, won)
 
     def _cb(self, risky, player, opp, minp, won):
@@ -1181,7 +1192,7 @@ class SetHistory:
         if low[2] > 4:
             return               # видели сет не с начала — минимум шанса неточный
         for player, opp, minp, won in ((t["t1"], t["t2"], low[0], won1), (t["t2"], t["t1"], low[1], not won1)):
-            self.db.execute("INSERT INTO tt_cb VALUES(?,?,?,?,?,?,?,?)", (time.time(), t["id"], setno,
+            self.db.execute("INSERT INTO tt_cb2 VALUES(?,?,?,?,?,?,?,?)", (time.time(), t["id"], setno,
                             int(t.get("risky", False)), player, opp, round(minp, 4), int(won)))
             self._cb(bool(t.get("risky", False)), player, opp, minp, int(won))
 
@@ -1192,7 +1203,7 @@ class SetHistory:
                            (self.cb_pl, trailing, f"{trailing} отыгрывает проигрышный сет"),
                            (self.cb_blown, leader, f"{leader} упускает выигрышный сет")):
             c = d.get(k)
-            if not c or c[2] < 5:
+            if not c or c[2] < (5 if d is self.cb_glob else TT_CB_MIN_N):
                 continue
             r = (c[0] + TT_CB_K) / (c[1] + TT_CB_K)
             if d is self.cb_glob:
@@ -1431,15 +1442,154 @@ def tt_fc_line(t):
             + ("" if fc["elo"] else "\n(игроков ещё мало в базе — прогноз только по кэфам)"))
 
 
+class TTLearn:
+    """Самообучение: каждый прогноз (следующий сет, матч, тотал очков) записывается, после матча сверяется
+    с итогом, и раз в 30 мин сканер переучивается: насколько верить своей модели, а насколько — рынку,
+    и на сколько очков он ошибается в тотале. Чем больше база — тем точнее."""
+
+    def __init__(self, db):
+        self.db = db
+        db.execute("""CREATE TABLE IF NOT EXISTS tt_pred(ts REAL, id INT, stage INT, kind TEXT, risky INT,
+                      pm REAL, pk REAL, pf REAL, y REAL, PRIMARY KEY(id, stage, kind))""")
+        self.w, self.n, self.bias, self.fit_ts, self.rep_ts = {}, {}, {}, 0, time.time()
+        self.vroi = {}
+        self.fit()
+
+    @staticmethod
+    def feats(pm, pk):
+        return [1.0, logit(pm), logit(pk if pk is not None else pm)]
+
+    def log(self, t, stage, kind, pm, pk, pf):
+        self.db.execute("INSERT OR IGNORE INTO tt_pred VALUES(?,?,?,?,?,?,?,?,NULL)",
+                        (time.time(), t["id"], stage, kind, int(bool(t.get("risky"))), pm, pk, pf))
+
+    def resolve(self, mid, kind, y, stage=None):
+        q = "UPDATE tt_pred SET y=? WHERE id=? AND kind=? AND y IS NULL"
+        args = [y, mid, kind]
+        if stage is not None:
+            q += " AND stage=?"
+            args.append(stage)
+        self.db.execute(q, args)
+
+    def fit(self):
+        for kind in ("set", "match"):
+            rows = self.db.execute("SELECT pm, pk, y FROM tt_pred WHERE kind=? AND y IS NOT NULL "
+                                   "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
+            self.n[kind] = len(rows)
+            if len(rows) < LEARN_MIN:
+                self.w.pop(kind, None)
+                continue
+            prior = [0.0, BLEND, 1 - BLEND]
+            w = list(self.w.get(kind, prior))
+            X = [self.feats(pm, pk) for pm, pk, _ in rows]
+            Y = [y for _, _, y in rows]
+            n = len(rows)
+            for _ in range(200):
+                g = [0.0, 0.0, 0.0]
+                for x, y in zip(X, Y):
+                    e = sigm(sum(a * b for a, b in zip(w, x))) - y
+                    for j in range(3):
+                        g[j] += e * x[j]
+                w = [w[j] - 0.5 * (g[j] / n + LEARN_L2 * (w[j] - prior[j])) for j in range(3)]
+            self.w[kind] = w
+        for r in (0, 1):
+            rows = self.db.execute("SELECT y - pm FROM tt_pred WHERE kind='total' AND risky=? AND y IS NOT NULL "
+                                   "ORDER BY ts DESC LIMIT 1500", (r,)).fetchall()
+            n = len(rows)
+            self.n[f"total{r}"] = n
+            xs = sorted(x for x, in rows)
+            self.bias[r] = xs[n // 2] * n / (n + 50) if n else 0.0      # медиана ошибки, осторожно
+        self.vroi = {}
+        try:
+            for m, pnl, st in self.db.execute("SELECT market, pnl, stake FROM bets WHERE result IS NOT NULL "
+                                              "AND market LIKE 'ТТ %' AND stake > 0"):
+                g = "ТТ Сет" if m.startswith("ТТ Сет") else m
+                v = self.vroi.setdefault(g, [0, 0.0, 0.0])
+                v[0] += 1
+                v[1] += pnl
+                v[2] += st
+        except sqlite3.Error:
+            pass
+        self.fit_ts = time.time()
+
+    def muted(self, g):
+        v = self.vroi.get(g)
+        return bool(v and v[0] >= VALUE_MUTE_N and v[2] and v[1] / v[2] * 100 < VALUE_MUTE_ROI)
+
+    def maybe_fit(self):
+        if time.time() - self.fit_ts > LEARN_EVERY:
+            self.fit()
+
+    def combine(self, kind, pm, pk):
+        w = self.w.get(kind)
+        if not w:
+            return pm if pk is None else BLEND * pm + (1 - BLEND) * pk
+        return sigm(sum(a * b for a, b in zip(w, self.feats(pm, pk))))
+
+    def tbias(self, risky):
+        return self.bias.get(int(bool(risky)), 0.0)
+
+    def stats(self):
+        """Точность: как часто фаворит прогноза побеждал; ошибка (Brier) у модели, рынка и итоговая; тотал."""
+        out = []
+        for kind, title in (("set", "Следующий сет"), ("match", "Матч")):
+            rows = self.db.execute("SELECT pm, pk, pf, y FROM tt_pred WHERE kind=? AND y IS NOT NULL "
+                                   "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
+            if not rows:
+                out.append(f"{title}: пока нет проверенных прогнозов")
+                continue
+            n = len(rows)
+            hit = sum(1 for _, _, pf, y in rows if (pf >= 0.5) == (y == 1)) / n
+            bf = sum((pf - y) ** 2 for _, _, pf, y in rows) / n
+            wk = [(pm, pk, y) for pm, pk, _, y in rows if pk is not None]
+            vs = ""
+            if wk:
+                bm = sum((pm - y) ** 2 for pm, _, y in wk) / len(wk)
+                bk = sum((pk - y) ** 2 for _, pk, y in wk) / len(wk)
+                bl = sum((self.combine(kind, pm, pk) - y) ** 2 for pm, pk, y in wk) / len(wk)
+                best = "обучение лучше рынка ✅" if bl < bk - 0.001 else ("на уровне рынка" if bl <= bk + 0.001
+                                                                         else "рынок пока точнее ❗")
+                vs = f"\n  ошибка: модель {bm:.3f} · рынок {bk:.3f} · после обучения {bl:.3f} → {best}"
+            cal = []
+            for lo, hi in ((0.5, 0.6), (0.6, 0.7), (0.7, 0.8), (0.8, 1.01)):
+                b = [(pf if pf >= 0.5 else 1 - pf, (y == 1) == (pf >= 0.5)) for _, _, pf, y in rows
+                     if lo <= max(pf, 1 - pf) < hi]
+                if len(b) >= 10:
+                    cal.append(f"{lo * 100:.0f}–{min(hi, 1) * 100:.0f}%: сбылось {sum(x for _, x in b) / len(b) * 100:.0f}% "
+                               f"из {len(b)}")
+            w = self.w.get(kind)
+            ws = (f"\n  веса: модель {w[1]:.2f} · рынок {w[2]:.2f}" if w
+                  else f"\n  обучение включится с {LEARN_MIN} прогнозов (сейчас {n})")
+            out.append(f"{title}: проверено {n}, фаворит прогноза выиграл в {hit * 100:.0f}% (ошибка {bf:.3f})"
+                       + vs + ws + ("\n  калибровка: " + "; ".join(cal) if cal else ""))
+        rows = self.db.execute("SELECT pm, y, risky FROM tt_pred WHERE kind='total' AND y IS NOT NULL "
+                               "ORDER BY ts DESC LIMIT 3000").fetchall()
+        if rows:
+            n = len(rows)
+            mae = sum(abs(y - pm) for pm, y, _ in rows) / n
+            mae2 = sum(abs(y - pm - self.tbias(r)) for pm, y, r in rows) / n
+            out.append(f"Тотал очков: проверено {n}, ошибка в среднем {mae:.1f} очка → после обучения {mae2:.1f}; "
+                       f"поправка {self.tbias(0):+.1f} (обычные лиги) / {self.tbias(1):+.1f} (Лига Про и т.п.)")
+        else:
+            out.append("Тотал очков: пока нет проверенных матчей")
+        for g, (n, pnl, st) in sorted(self.vroi.items()):
+            roi = pnl / st * 100 if st else 0
+            out.append(f"VALUE {g}: ставок {n}, ROI {roi:+.1f}%"
+                       + (" → 🔇 в Telegram не шлю, пока не выйдет в плюс" if self.muted(g) else ""))
+        return "\n".join(out)
+
+
 class TTScanner:
     def __init__(self, db, tg):
         self.db, self.tg = db, tg
         self.last, self.cool, self.runs, self.open = {}, {}, {}, {}
         self.p0 = {}         # id -> сила игрока по кэфам до матча (считаем один раз)
-        self.lows = {}       # (id, сет) -> минимальный шанс на сет у каждого игрока
+        self.lows = {}       # (id, сет) -> минимальный шанс на сет у каждого игрока (для табло)
+        self.cps = {}        # (id, сет) -> шанс в контрольной точке (для статистики камбэков)
         self.hist = SetHistory(db)
         self.fut_cache, self.tot_cache = {}, {}
         self.adj = {}        # (id, сет) -> (поправка, объяснения, p с поправкой)
+        self.learn = TTLearn(db)
 
     def segments(self, line):
         roots = {i for i, s_ in line.sports.items() if "настольный теннис" in str(s_.get("name", "")).lower()}
@@ -1456,14 +1606,18 @@ class TTScanner:
         risky = " ⚠️ лига с риском договорных" if t["risky"] else ""
         emit(f"{C['m']}{C['B']}[🏓 {kind}]{C['x']} {head}\n      {C['m']}{text}{C['x']}")
         pl = tt_prob_line(t) if t.get("started") else ""
-        if TT_TG_KINDS is None or kind in TT_TG_KINDS:
+        mute = False
+        if kind == "VALUE":
+            g = "ТТ Матч" if key[1] in ("ТТ Матч", "pre-value") else "ТТ Тотал" if key[1] == "total" else "ТТ Сет"
+            mute = self.learn.muted(g)
+        if (TT_TG_KINDS is None or kind in TT_TG_KINDS) and not mute:
             hot = kind in HOT or key[-1] == "hot"
             if kind == "ПРОГНОЗ" and (FORECASTS == "off" or (FORECASTS == "hot" and not hot)):
                 pass
             else:
-                note = "" if hot else "\nℹ️ Для сведения, не совет на ставку"
+                note = "" if hot or kind in ("ПРОГНОЗ", "ОБУЧЕНИЕ") else "\nℹ️ Для сведения, не совет на ставку"
                 self.tg.send(f"{'🔥 ВАЖНО · ' if hot else ''}🏓 {kind}\n{head}\n{t['league']}{risky}\n{text}"
-                             + (f"\n{pl}" if pl and kind != "ПРОГНОЗ" else "") + note, route="tt")
+                             + (f"\n{pl}" if pl and kind not in ("ПРОГНОЗ", "ОБУЧЕНИЕ") else "") + note, route="tt")
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (time.time(), t["id"], "ТТ " + kind, "", t["cur_no"], t["s1"], t["s2"], text))
         return True
@@ -1518,6 +1672,11 @@ class TTScanner:
         for mid in [k for k in self.last if k not in seen]:
             self.settle_match(self.last.pop(mid))
         self.db.commit()
+        self.learn.maybe_fit()
+        if time.time() - self.learn.rep_ts > LEARN_REPORT:
+            self.learn.rep_ts = time.time()
+            if any(self.learn.n.values()):
+                self.tg.send("📚 🏓 ОБУЧЕНИЕ (настольный теннис)\n" + self.learn.stats(), route="tt")
 
     def signals(self, t, prev):
         r = self.runs.setdefault(t["id"], [0, 0])
@@ -1561,11 +1720,11 @@ class TTScanner:
         raw = cur
         cur, cbwhy = self.cb_adjust(t, cur)
         fut, scores = self.future(t, p, cur)
-        match = sum(v for k, v in scores.items() if k.startswith("3"))
-        if t["p1"] and t["p2"]:
-            match = BLEND * match + (1 - BLEND) * (1 / t["p1"]) / (1 / t["p1"] + 1 / t["p2"])
+        match_raw = sum(v for k, v in scores.items() if k.startswith("3"))
+        mk = (1 / t["p1"]) / (1 / t["p1"] + 1 / t["p2"]) if t["p1"] and t["p2"] else None
+        match = self.learn.combine("match", match_raw, mk)
         tot = self.totals(t, p)
-        return {"set": cur, "set_raw": raw, "cbwhy": cbwhy, "match": match, "point": p,
+        return {"set": cur, "set_raw": raw, "cbwhy": cbwhy, "match": match, "match_raw": match_raw, "point": p,
                 "known": t["id"] in self.p0, "adj": adj, "why": why,
                 "future": fut, "scores": scores, "total": tot}
 
@@ -1610,11 +1769,14 @@ class TTScanner:
 
     def totals(self, t, p):
         """Тотал очков матча: ожидание, линия и шанс ТБ (свой расчёт + сравнение с линией Фонбета)."""
-        key = (tuple(t["done"]), t["cur"], round(p, 3), t.get("tline"))
+        sh = self.learn.tbias(t.get("risky")) * (1 - len(t["done"]) / 5)   # чем ближе конец — тем меньше
+        key = (tuple(t["done"]), t["cur"], round(p, 3), t.get("tline"), round(sh, 1))
         hit = self.tot_cache.get(t["id"])
         if hit and hit[0] == key:
             return hit[1]
         dist = tt_total_dist(t, p)
+        if abs(sh) >= 0.5:
+            dist = {n + round(sh): v for n, v in dist.items()}
         z = sum(dist.values()) or 1
         mean = sum(n * v for n, v in dist.items()) / z
         acc, med = 0.0, round(mean)
@@ -1679,7 +1841,7 @@ class TTScanner:
         low = self.lows.setdefault(key, [raw, 1 - raw, sum(t["cur"])])
         if max(t["cur"]) <= TT_CB_MAX_PTS:
             for i, (q_raw, q_adj, name) in enumerate(((raw, pr["set"], t["t1"]), (1 - raw, 1 - pr["set"], t["t2"]))):
-                if q_raw <= 0.40 and q_adj - q_raw >= TT_CB_EARLY:
+                if q_raw <= 0.40 and q_adj - q_raw >= TT_CB_EARLY and q_adj >= TT_CB_SEND_MIN:
                     so = t["sets_odds"].get(t["cur_no"])
                     odd = f"\nКэф на {name} в этом сете: {so[i]}" if so else ""
                     self.send(t, "ВОЗМОЖЕН ПЕРЕЛОМ", f"{name} отстаёт: шанс по модели и рынку {pct(q_raw)}, "
@@ -1691,6 +1853,13 @@ class TTScanner:
                 self.send(t, "ПЕРЕЛОМ", f"{name}: шанс взять сет был {pct(low[i])}, теперь {pct(now_p)}",
                           (t["id"], "swing", t["cur_no"], i))
         low[0], low[1] = min(low[0], raw), min(low[1], 1 - raw)
+        # Минимум шанса за сет брать нельзя: он выбран «задним числом» и всегда занижает ожидание —
+        # отстающие тогда «отыгрываются чаще модели» даже при точной модели. Берём одну заранее заданную точку.
+        if max(t["cur"]) >= TT_CB_CHECK and key not in self.cps and low[2] <= 4:
+            self.cps[key] = [raw, 1 - raw, low[2]]
+        if len(self.cps) > 3000:
+            for k in list(self.cps)[:1000]:
+                self.cps.pop(k, None)
         if len(self.lows) > 3000:
             for k in list(self.lows)[:1000]:
                 self.lows.pop(k, None)
@@ -1736,7 +1905,8 @@ class TTScanner:
         except (ValueError, TypeError):
             L = round(mean) - 0.5
         over = sum(v for n, v in tot.items() if n > L) / z
-        t["fc"] = {"key": key, "set": s, "match": match, "mkt": mk, "elo": e is not None, "dist": dist, "why": why,
+        mean += self.learn.tbias(t.get("risky"))
+        t["fc"] = {"key": key, "set": s, "smkt": s_mkt, "match": match, "mkt": mk, "elo": e is not None, "dist": dist, "why": why,
                    "tmean": mean, "tline": L, "tover": over}
         return t["fc"]
 
@@ -1745,6 +1915,13 @@ class TTScanner:
         pr = t["pr"]
         so = t["sets_odds"].get(t["cur_no"])
         mk = (1 / so[0]) / (1 / so[0] + 1 / so[1]) if so else None
+        pm = tt_set_prob(*t["cur"], self.set_adjust(t, pr["point"])[2])     # своя модель, без рынка
+        pr["set"] = self.learn.combine("set", pm, mk)
+        mkm = (1 / t["p1"]) / (1 / t["p1"] + 1 / t["p2"]) if t["p1"] and t["p2"] else None
+        self.learn.log(t, t["cur_no"], "set", pm, mk, pr["set"])
+        self.learn.log(t, t["cur_no"], "match", pr["match_raw"], mkm, pr["match"])
+        if pr.get("total"):
+            self.learn.log(t, t["cur_no"], "total", pr["total"]["mean"], None, None)
         hot = max(pr["set"], 1 - pr["set"]) >= 0.65 or (mk is not None and abs(pr["set"] - mk) >= 0.08) \
             or abs(pr.get("adj") or 0) >= TT_HIST_SIGNAL
         fav = t["t1"] if pr["set"] >= 0.5 else t["t2"]
@@ -1761,6 +1938,9 @@ class TTScanner:
         left = start - time.time() if start else 0
         if start and left > TT_PRE_SEND:
             return
+        self.learn.log(t, 1, "set", fc["set"], fc["smkt"], self.learn.combine("set", fc["set"], fc["smkt"]))
+        self.learn.log(t, 0, "match", fc["match"], fc["mkt"], self.learn.combine("match", fc["match"], fc["mkt"]))
+        self.learn.log(t, 0, "total", fc["tmean"], None, None)
         edge = fc["match"] - fc["mkt"]
         if not fc["elo"] or abs(edge) < TT_PRE_EDGE:
             when = f" ~{max(0, round(left / 60))} мин" if start else ""
@@ -1769,7 +1949,8 @@ class TTScanner:
             return
         fav, odd = (t["t1"], t["p1"]) if edge > 0 else (t["t2"], t["p2"])
         pm = fc["match"] if edge > 0 else 1 - fc["match"]
-        p = BLEND * pm + (1 - BLEND) * (fc["mkt"] if edge > 0 else 1 - fc["mkt"])
+        p1w = self.learn.combine("match", fc["match"], fc["mkt"])
+        p = p1w if edge > 0 else 1 - p1w
         ev = (p * odd - 1) * 100
         text = (f"До начала{f' ~{max(0, round(left / 60))} мин' if start else ''}. Мы за {fav}: "
                 f"{pct(pm)} на матч, рынок даёт {pct(pm - abs(edge))}\n" + tt_fc_line(t)
@@ -1812,9 +1993,7 @@ class TTScanner:
         cands = []
         if t["p1"] and t["p2"]:
             cands.append(("ТТ Матч", "", t["p1"], t["p2"], mdl["match"]))
-        if t["cur_no"] in t["sets_odds"] and max(t["cur"]) <= 8:     # в концовке сета кэфы скачут — не лезем
-            cur_adj = self.cb_adjust(t, mdl["cur"])[0]       # с поправкой на камбэки этих игроков
-            cands.append((f"ТТ Сет{t['cur_no']}", str(t["cur_no"]), *t["sets_odds"][t["cur_no"]], cur_adj))
+        # идущий сет — без ставок (только прогноз перед сетом и ВОЗМОЖЕН ПЕРЕЛОМ)
         nxt = t["cur_no"] + 1
         if nxt in t["sets_odds"] and max(t["s1"], t["s2"]) < 2:
             cands.append((f"ТТ Сет{nxt}", str(nxt), *t["sets_odds"][nxt], mdl["next"]))
@@ -1825,8 +2004,11 @@ class TTScanner:
             self.total_value(t, T)
         for market, setno, o1, o2, pm in cands:
             mk1 = (1 / o1) / (1 / o1 + 1 / o2)
+            if self.db.execute("SELECT 1 FROM bets WHERE id=? AND market=? LIMIT 1", (t["id"], market)).fetchone():
+                continue          # по этому рынку уже есть ставка — не ставим ещё раз (и на соперника тоже)
+            pl1 = self.learn.combine("match" if market == "ТТ Матч" else "set", pm, mk1)
             for sel, odd, pmod, pmkt, name in (("П1", o1, pm, mk1, t["t1"]), ("П2", o2, 1 - pm, 1 - mk1, t["t2"])):
-                p = BLEND * pmod + (1 - BLEND) * pmkt
+                p = pl1 if sel == "П1" else 1 - pl1
                 ev = (p * odd - 1) * 100
                 if ev < TT_EV_MIN or not (TT_ODDS[0] <= odd <= TT_ODDS[1]):
                     continue
@@ -1876,7 +2058,9 @@ class TTScanner:
             pnl = stake * (odd - 1) if win else -stake
             self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
                             (t["s1"], t["s2"], "WIN" if win else "LOSE", round(pnl, 2), rowid))
-            self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({sel} {ln}, было {total}): {pnl:+.0f}", route="tt")
+            if not self.learn.muted("ТТ Тотал"):
+                self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({sel} {ln}, было {total}): {pnl:+.0f}",
+                             route="tt")
 
     def _settle(self, t, market, winner1):
         rows = self.db.execute("SELECT rowid, sel, odd, stake FROM bets WHERE id=? AND market=? AND result IS NULL",
@@ -1886,20 +2070,32 @@ class TTScanner:
             pnl = stake * (odd - 1) if win else -stake
             self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
                             (t["s1"], t["s2"], "WIN" if win else "LOSE", round(pnl, 2), rowid))
-            self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({market}): {pnl:+.0f}", route="tt")
+            if not self.learn.muted("ТТ Сет" if market.startswith("ТТ Сет") else market):
+                self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({market}): {pnl:+.0f}", route="tt")
+
+    def learn_resolve(self, t):
+        if t["s1"] != t["s2"] and max(t["s1"], t["s2"]) >= 3:
+            self.learn.resolve(t["id"], "match", 1 if t["s1"] > t["s2"] else 0)
+            if len(t["done"]) == t["s1"] + t["s2"]:
+                self.learn.resolve(t["id"], "total", sum(a + b for a, b in t["done"]))
 
     def settle_sets(self, t, prev):
         for i, (a, b) in enumerate(t["done"], start=1):
-            if i > len(prev["done"]) and (t["id"], i) in self.lows:
-                self.hist.add_set(t, i, self.lows.pop((t["id"], i)), a > b)
+            if i > len(prev["done"]):
+                self.learn.resolve(t["id"], "set", 1 if a > b else 0, stage=i)
+            if i > len(prev["done"]) and (t["id"], i) in self.cps:
+                self.hist.add_set(t, i, self.cps.pop((t["id"], i)), a > b)
+            self.lows.pop((t["id"], i), None)
             if i > len(prev["done"]):
                 self._settle(t, f"ТТ Сет{i}", a > b)
         if t["fin"] and not prev["fin"]:
+            self.learn_resolve(t)
             self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
             self.settle_total(t)
             self.hist.add(t, t.get("risky", False), t.get("league", ""))
 
     def settle_match(self, t):
+        self.learn_resolve(t)
         if t["s1"] != t["s2"] and max(t["s1"], t["s2"]) >= 3:
             self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
         self.settle_total(t)
@@ -2563,7 +2759,10 @@ def bot_answer(text, sc, tt):
                 "• хоккей · теннис — live с шансами\n"
                 "Чаты: добавьте бота в группу и напишите там /football, /tt, /hockey, /tennis или /hot (важное).\n"
                 "/where — куда что приходит, /reset — отвязать чат\n"
+                "• обучение — насколько точны прогнозы по теннису и чему сканер научился\n"
                 "• имя игрока или команды — подробно по матчу")
+    if q in ("обучение", "learn", "точность") and tt:
+        return "📚 🏓 ОБУЧЕНИЕ\n" + tt.learn.stats()
     for o in OTHERS:
         if (o.sport == "hockey" and q in ("хоккей", "hockey")) or \
                 (o.sport == "tennis" and q in ("теннис", "большой теннис", "tennis")):
@@ -2612,8 +2811,11 @@ def run():
     TG_REF[:] = [tg]
     hl = Highlightly(cfg) if cfg.get("hl_key") else None
     feed, line, sc = Feed(), Line(), Scanner(db, tg, hl)
-    tt = TTScanner(db_open("tt"), tg) if TT_ON else None
-    others = [SportScanner(k, db_open(k), tg) for k, on in SPORTS_ON.items() if on]
+    on = set(cfg.get("sports") or ("fb", "tt", "hockey", "tennis"))
+    fb_on = "fb" in on
+    tt = TTScanner(db_open("tt"), tg) if TT_ON and "tt" in on else None
+    others = [SportScanner(k, db_open(k), tg) for k, v in SPORTS_ON.items() if v and k in on]
+    print("Включено: " + ", ".join(ROUTE_NAMES[r] for r in SPORT_ROUTES if r in on))
     OTHERS[:] = others
     if hl:
         print(f"Highlightly подключён, осталось запросов сегодня: {hl.left()}")
@@ -2626,10 +2828,12 @@ def run():
         try:
             d, full = feed.fetch()
             line.apply(d, full)
-            matches = line.matches()
-            sc.process(matches)
+            matches = line.matches() if fb_on else []
+            if fb_on:
+                sc.process(matches)
             try:
-                sc.pre(line.matches(upcoming=True))
+                if fb_on:
+                    sc.pre(line.matches(upcoming=True))
             except Exception as e:
                 LOG.append(f"{datetime.now():%H:%M} ⚠️ прогноз футбола: {e!r}"[:90])
             if tt:
@@ -2811,6 +3015,17 @@ def setup():
             cfg.pop("chat_id", None)
         else:
             print(f"{C['y']}Это не похоже на токен бота (вид 123456:ABC...). Не сохраняю.{C['x']}")
+    cur = cfg.get("sports") or list(SPORT_ROUTES)
+    names = {"fb": "футбол", "tt": "тт", "hockey": "хоккей", "tennis": "теннис"}
+    v = input(f"Какие виды спорта сканировать: футбол, тт, хоккей, теннис (через пробел; сейчас: "
+              f"{' '.join(names[r] for r in cur)}): ").strip().lower().replace(",", " ")
+    if v:
+        back = {n: r for r, n in names.items()} | {"настольный": "tt", "футбол": "fb"}
+        sel = [back[w] for w in v.split() if w in back]
+        if sel:
+            cfg["sports"] = sel
+        else:
+            print(f"{C['y']}Не понял — оставляю как есть.{C['x']}")
     bots = cfg.setdefault("bots", {})
     print("\nОтдельный бот для каждого вида спорта (Enter — оставить как есть; «-» — убрать, слать основным):")
     for r in BOT_ROUTES:
@@ -3001,6 +3216,12 @@ def tg_check():
         print(f"  {nm}: {own} → {'своя группа' if chats.get(rr) else 'личный чат'}")
 
 
+def learn_report():
+    db = db_open("tt")
+    L = TTLearn(db)
+    print("📚 Самообучение — настольный теннис\n" + L.stats())
+
+
 def sets_report():
     db = db_open("tt")
     h = SetHistory(db)
@@ -3072,6 +3293,7 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     apply_cfg()
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "sets": sets_report, "tg": tg_check}.get(cmd, run)()
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "sets": sets_report, "tg": tg_check,
+         "learn": learn_report}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
