@@ -2681,6 +2681,9 @@ class TTScanner:
                     return
                 text = (f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, идёт {t['cur_no']}-й"
                         + (" · ⚠️ договорные" if t["risky"] else "") + "\n" + "\n".join(rows))
+                sline, sgo = streak_state(self.db)
+                if sline:
+                    text += "\n" + sline + ("\n📈 СИГНАЛ: по базе после такой серии решения заходят чаще" if sgo else "")
                 short = True
                 act = [d for d in decs if d["lvl"] != "ПРОПУСК"]
                 if act:
@@ -3237,6 +3240,56 @@ def streak_lines(db):
     out.append("  Вывод: серии есть — исход зависит от предыдущих." if found else
                "  Вывод: серий нет — после побед и после проигрышей заходит примерно одинаково, ловить «полосу» бессмысленно.")
     return out
+
+
+_STREAK_CACHE = {}
+
+
+def streak_state(db):
+    """Текущая серия решений (🟢+🟡) и проверка по базе: заходит ли после такой серии чаще обычного.
+    Возвращает (строку для сообщения, «проверенный сигнал» True/False)."""
+    hit = _STREAK_CACHE.get(id(db))
+    if hit and time.time() - hit[0] < 30:
+        return hit[1]
+    st = [x[4] for x in dec_log_rows(db, time.time() - 30 * 86400) if x[1] != "ПРОПУСК"]
+    res = ("", False)
+    if st:
+        last = st[-1]
+        run = 0
+        for v in reversed(st):
+            if v != last:
+                break
+            run += 1
+        marks = "".join("✅" if v else "❌" for v in st[-6:])
+        base = sum(st) / len(st)
+        # что бывает после такой же серии (k подряд того же знака) — по всей базе
+        k = min(run, 4)
+        nxt = [st[i] for i in range(k, len(st)) if all(st[i - j] == last for j in range(1, k + 1))]
+        proven = False
+        note = ""
+        if len(nxt) >= 30 and len(st) >= 200:
+            pn = sum(nxt) / len(nxt)
+            se = (base * (1 - base) / len(nxt)) ** 0.5 or 1
+            z = (pn - base) / se
+            note = f"по базе после такой серии заходит {pn:.0%} (обычно {base:.0%})"
+            proven = abs(z) >= 2.6
+            note += " — закономерность подтверждена 📈" if proven and z > 0 else \
+                    " — закономерность подтверждена: после такой серии хуже ⚠️" if proven else " — разницы нет"
+        elif len(st) < 200:
+            note = f"идёт анализ серий ({len(st)} решений, нужно 200)"
+        else:
+            note = f"идёт анализ: таких серий в базе пока {len(nxt)}, нужно 30"
+        if not last and run >= 2:
+            head = f"🔴 Серия поражений: {run} подряд {marks}"
+        elif last and run >= 2:
+            head = f"🟢 Серия побед: {run} подряд {marks}"
+        elif last and len(st) >= 3 and not st[-2] and not st[-3]:
+            head = f"🟢 Серия поражений прервана {marks}"
+        else:
+            head = f"Последние решения: {marks}"
+        res = (f"{head} · {note}", proven and not last and nxt and sum(nxt) / len(nxt) > base)
+    _STREAK_CACHE[id(db)] = (time.time(), res)
+    return res
 
 
 PICK_BUF = []            # прогнозы, присланные боту для сравнения: (время, разбор)
