@@ -4171,7 +4171,8 @@ def auto_report(tt):
     ms = mkt_stats(db)
     sets = [(k, v) for k, v in sorted(ms.items()) if k.startswith("сет ")]
     if sets:
-        out.append("Сеты: " + " · ".join(f"{k[4:]}-й {v[0]} ст. ROI {v[2]:+.0%}" for k, v in sets))
+        out.append("Сеты (кэф от 1.30 и value): " + " · ".join(
+            f"{'▶️ идущий' if k == 'сет идёт' else k[4:] + '-й'} {v[0]} ст. ROI {v[2]:+.0%}" for k, v in sets))
     if AUTO["feed_resets"]:
         out.append(f"Связь с Фонбетом восстанавливал сам: {AUTO['feed_resets']} раз")
     out.append("Сам поменял: " + ("; ".join(AUTO["notes"][-4:]) if AUTO["notes"] else "пока ничего — всё в норме"))

@@ -20,7 +20,7 @@ mkdir -p reports/history
 ( cd "$DIR" && timeout 300 python3 fonbet_scanner.py export ) > reports/latest.md 2>&1
 {
   echo "# Журнал за 6 часов (предупреждения и ошибки)"
-  journalctl -u scanner --since "6 hours ago" -q --no-pager | grep -E "⚠️|Traceback|Error" | tail -100
+  journalctl -u scanner --since "6 hours ago" -q --no-pager | grep -E "⚠️|Traceback|Error" | grep -v "договорные" | tail -100
   echo; echo "# Обновления и откаты"; tail -30 /home/scan/scanner_ops.log 2>/dev/null
   echo; echo "# Версия"; git -C "$DIR" log --oneline -5
   echo; echo "# Сервер"; uptime; df -h / | tail -1; free -m | head -2

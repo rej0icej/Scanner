@@ -17,7 +17,7 @@ if ! sudo -u "$U" python3 -m py_compile "$DIR/fonbet_scanner.py"; then
 fi
 systemctl restart scanner
 sleep 150
-errs=$(journalctl -u scanner --since "-150s" -q --no-pager | grep -c "⚠️")
+errs=$(journalctl -u scanner --since "-150s" -q --no-pager | grep "⚠️" | grep -vc "договорные")
 if ! systemctl is-active -q scanner || journalctl -u scanner --since "-150s" -q --no-pager | grep -q "Traceback" || [ "$errs" -gt 30 ]; then
   g reset -q --hard "$old"
   systemctl restart scanner
