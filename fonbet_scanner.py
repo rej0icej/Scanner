@@ -51,7 +51,7 @@ HL_SCAN_EVERY = 900      # раз в 15 мин сам смотрит самый 
 # --- VALUE-модель ---
 BANK = 10000             # банк (меняется через setup)
 EV_MIN = 6               # сообщать, если ожидаемая доходность >= 6%
-VALUE_ODDS = (1.60, 4.00)
+VALUE_ODDS = (1.40, 4.00)
 VALUE_MIN, VALUE_MAX = 15, 85
 BLEND = 0.5              # доля модели в оценке, остальное — рынок
 PRIOR_GOALS, PRIOR_W = 2.6, 30
@@ -73,7 +73,7 @@ TT_SWING_FROM, TT_SWING_TO = 0.40, 0.65               # ПЕРЕЛОМ: шанс
 # --- Настольный теннис ---
 TT_ON = True             # сканировать настольный теннис (те же данные Фонбета, без доп. трафика)
 TT_EV_MIN = 8            # value по теннису — от +8% (модель проще, порог выше)
-TT_ODDS = (1.60, 4.00)
+TT_ODDS = (1.30, 4.00)
 TT_MIN_POINTS = 18       # не считать value, пока в матче сыграно меньше очков
 TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель (подбирается сам по базе)
 TT_PRIOR_GRID = (15, 25, 40, 60, 90, 130)
@@ -2074,7 +2074,7 @@ class TTLearn:
 
     def calib(self, kind, p):
         """Поправка на самоуверенность: если «60–70%» на деле сбывались в 55%, то и сейчас считаем ближе к 55%."""
-        if p is None:
+        if p is None or DEC_CLASSIC:
             return p
         tab = (getattr(self, "cal", {}) or {}).get(kind) or {}
         f = max(p, 1 - p)
@@ -2903,7 +2903,7 @@ class TTScanner:
 
     def v_muted(self, g):
         """VALUE молчит, если в минусе его группа ставок или весь тип рынка (тотал / сет / матч)."""
-        return self.learn.muted(g) or bool(mkt_muted(self.db, {"ТТ Тотал": "тотал", "ТТ Матч": "матч"}.get(g, "сет")))
+        return self.learn.muted(g) or (not DEC_CLASSIC and bool(mkt_muted(self.db, {"ТТ Тотал": "тотал", "ТТ Матч": "матч"}.get(g, "сет"))))
 
     def _settle(self, t, market, winner1):
         rows = self.db.execute("SELECT rowid, sel, odd, stake FROM bets WHERE id=? AND market=? AND result IS NULL",
@@ -3149,6 +3149,10 @@ DEC_RULE_MIN = 60        # переключаться не раньше, чем 
 DEC_RULE_NAME = {"ev": "по выгоде кэфа", "p": "по вероятности"}
 
 
+DEC_CLASSIC = True        # решения «как в 14:30»: по шансу 65% / 57%, без фильтров по кэфу, рынкам и поправки на точность
+DEC_C_TAKE = {2: 0.65, 3: 0.55}
+DEC_C_CARE = {2: 0.57, 3: 0.47}
+DEC_C_ODD_FLOOR = 1.30    # улучшение: кэфы ниже 1.30 в плюс не выводят — такие решения молча ⚪
 DEC_ODD_MIN = 1.60        # 🟢/🟡 — только с кэфом от 1.60
 DEC_VALUE = 1.05          # ...и только value: кэф выше справедливого (1/шанс) хотя бы на 5%
 
@@ -3165,6 +3169,8 @@ def pick2(fav, dog):
     """Фаворит по модели или андердог: если на фаворита кэф занижен, а на андердога завышен
     настолько, что ставка на андердога в плюс (EV от DOG_EV) — кандидат андердог с пометкой 🐶."""
     e = _ev(dog)
+    if DEC_CLASSIC:
+        return fav
     if e is not None and e * 100 >= DOG_EV and DOG_ODDS[0] <= dog[4] <= DOG_ODDS[1]:
         return ("🐶 " + dog[0],) + tuple(dog[1:])
     return fav
@@ -3172,6 +3178,8 @@ def pick2(fav, dog):
 
 def dog3(probs, odds, names, label, keyf):
     """Исход 1Х2: лучший не-фаворитный исход, если кэф на него завышен (EV от DOG_EV)."""
+    if DEC_CLASSIC:
+        return None
     fav = max(range(3), key=lambda i: probs[i])
     best = None
     for i in range(3):
@@ -3197,6 +3205,8 @@ def tot2(label, line, pover, o_over, o_under, raw=None):
 
 def odd_from(p):
     """С какого кэфа брать: не ниже 1.60 и не ниже справедливого + 5%."""
+    if DEC_CLASSIC:
+        return max(DEC_C_ODD_FLOOR, 1 / p)
     return max(DEC_ODD_MIN, DEC_VALUE / p)
 
 
@@ -3208,7 +3218,32 @@ def DEC_DOG_EV():
     return DOG_EV
 
 
+def _dec_classic(cands, risky, rule):
+    best = None
+    for c in cands:
+        if not c or c[1] is None:
+            continue
+        label, p, n, key = c[:4]
+        odd = c[4] if len(c) > 4 else None
+        raw = c[5] if len(c) > 5 else None
+        ev = (p * odd - 1) * 100 if odd else None
+        lvl = "БРАТЬ" if p >= DEC_C_TAKE[n] else "ОСТОРОЖНО" if p >= DEC_C_CARE[n] else "ПРОПУСК"
+        why = ""
+        if risky and lvl == "БРАТЬ":
+            lvl, why = "ОСТОРОЖНО", "лига с риском договорных"
+        if lvl != "ПРОПУСК" and odd and odd < DEC_C_ODD_FLOOR:
+            lvl, why = "ПРОПУСК", f"кэф {odd} слишком мал — в плюс не выйти"
+        d = {"lvl": lvl, "label": label, "p": p, "key": key, "risky": risky, "odd": odd, "ev": ev, "why": why,
+             "rule": rule, "raw": raw}
+        score = (LVL_RANK[lvl], p - DEC_C_TAKE[n])
+        if best is None or score > best[0]:
+            best = (score, d)
+    return best[1] if best else None
+
+
 def _dec_one(cands, risky, rule):
+    if DEC_CLASSIC:
+        return _dec_classic(cands, risky, rule)
     best = None
     for c in cands:
         if not c or c[1] is None:
@@ -3589,7 +3624,7 @@ DEC_CAL_MIN = 40         # поправка на точность включае
 def dec_calib(db, p):
     """Как на деле сбываются решения этого вида спорта с таким шансом — и поправка, только вниз
     (если «70%» сбываются в 60%, считаем ближе к 60%; смелее практики не делаем)."""
-    if db is None or p is None:
+    if db is None or p is None or DEC_CLASSIC:
         return p
     try:
         n, w = db.execute("SELECT COUNT(*), COALESCE(SUM(ok), 0) FROM dec_log WHERE p BETWEEN ? AND ?",
@@ -3710,7 +3745,7 @@ def decide(cands, risky=False, db=None):
     d = _dec_one(cands, risky, DEC_RULE)
     if d:
         d["alt"] = _dec_one(cands, risky, other)
-        if db is not None and d["lvl"] != "ПРОПУСК":
+        if db is not None and d["lvl"] != "ПРОПУСК" and not DEC_CLASSIC:
             st = mkt_muted(db, d["label"])
             if st:
                 d["lvl"], d["why"] = "ПРОПУСК", (f"рынок «{mkt_type(d['label'])}» в минусе: {st[0]} ст., "
