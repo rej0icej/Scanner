@@ -3021,6 +3021,35 @@ def daily_send(cfg, tg, scanners):
                 route=route)
 
 
+DEC_CAL_MIN = 40         # поправка на точность включается, когда похожих (±5 п.п.) сыгравших решений набралось столько
+
+
+def dec_calib(db, p):
+    """Как на деле сбываются решения этого вида спорта с таким шансом — и поправка, только вниз
+    (если «70%» сбываются в 60%, считаем ближе к 60%; смелее практики не делаем)."""
+    if db is None or p is None:
+        return p
+    try:
+        n, w = db.execute("SELECT COUNT(*), COALESCE(SUM(ok), 0) FROM dec_log WHERE p BETWEEN ? AND ?",
+                          (p - 0.05, p + 0.05)).fetchone()
+    except sqlite3.Error:
+        return p
+    if not n or n < DEC_CAL_MIN:
+        return p
+    return min(p, (w + 30 * p) / (n + 30))
+
+
+def calib_cands(db, cands):
+    """Кандидаты в решение — с поправкой на реальную точность; исходный шанс идёт 6-м полем (для подписи)."""
+    out = []
+    for c in cands:
+        if not c or c[1] is None:
+            out.append(c)
+            continue
+        out.append((c[0], dec_calib(db, c[1]), c[2], c[3], c[4] if len(c) > 4 else None, c[1]))
+    return out
+
+
 def dec_roi_add(db, rule, d, ok):
     """Условная ставка 1 на каждое БРАТЬ/ОСТОРОЖНО — сравниваем правила не по % угаданного, а по деньгам:
     правило «по выгоде» берёт кэфы повыше, угадывает реже, но должно платить больше."""
@@ -3263,6 +3292,7 @@ class SportScanner:
         self.last, self.hist, self.cool, self.fc_sent, self.brk = {}, {}, {}, set(), {}
         self.anchor, self.reg, self.bet_mk, self.gone = {}, {}, set(), {}
         self.track, self.ah_sent, self.snaps, self.p_open = {}, set(), {}, {}
+        self.tn_bo5 = set()       # матчи большого тенниса, которые оказались до 3 побед
 
     # --- хоккей: своя модель (сила команд до матча + время + счёт) ---
     def hk_set_anchor(self, m, pre):
@@ -3447,8 +3477,7 @@ class SportScanner:
         if not (m["p1"] and m["p2"]):
             return None
         P = (1 / m["p1"]) / (1 / m["p1"] + 1 / m["p2"])
-        lg = m["league"].lower()
-        need = 3 if ("шлем" in lg or "slam" in lg) and "жен" not in lg and "wta" not in lg else 2
+        need = self.tn_need(m)
         a, b = m["s1"], m["s2"]
         sp = tennis_set_p(a, b, P, need)
         top = " · ".join(f"{k} {pct(v)}" for k, v in tennis_scores(a, b, sp, need))
@@ -3473,8 +3502,17 @@ class SportScanner:
 
     # --- прогноз НАПЕРЁД и итог по каждому прогнозу ---
     def tn_need(self, m):
+        if m["id"] in self.tn_bo5:
+            return 3
         lg = m["league"].lower()
-        return 3 if ("шлем" in lg or "slam" in lg) and "жен" not in lg and "wta" not in lg else 2
+        return 3 if ("шлем" in lg or "slam" in lg or "до 3 побед" in lg) and "жен" not in lg and "wta" not in lg else 2
+
+    def tn_detect_bo5(self, m):
+        """Матч до 3 побед узнаём и по ходу: у кого-то 2 сета, а следующий сет уже идёт (или сыграно 4+ сета)."""
+        a, b = m["s1"], m["s2"]
+        g = m["parts"][a + b] if len(m["parts"]) > a + b else (0, 0)
+        if a + b >= 4 or (max(a, b) == 2 and not m["fin"] and sum(g) > 0):
+            self.tn_bo5.add(m["id"])
 
     def ahead(self, m, prev):
         if not AHEAD_ONLY:
@@ -3486,6 +3524,7 @@ class SportScanner:
 
     def ahead_tennis(self, m, prev):
         mid, a, b = m["id"], m["s1"], m["s2"]
+        self.tn_detect_bo5(m)
         need = self.tn_need(m)
         tr = self.track.get(mid)
         # итог сета, на который был прогноз
@@ -3508,9 +3547,11 @@ class SportScanner:
                              route=self.sport)
             else:
                 tr.setdefault("setw", {})[k] = 1 if a > prev["s1"] else 2
-        if m["fin"] or max(a, b) >= need:
+        if m["fin"] or (max(a, b) >= need and need == 3):
             self.ahead_final(m)
             return
+        if max(a, b) >= need:
+            return      # 2 сета у кого-то: либо конец (итог — когда матч уйдёт из линии), либо это матч до 3 побед
         if not (m["p1"] and m["p2"]):
             return
         P = (1 / m["p1"]) / (1 / m["p1"] + 1 / m["p2"])
@@ -3556,7 +3597,7 @@ class SportScanner:
             side = "ТБ" if tot[1] >= 0.5 else "ТМ"
             cands.append((f"тотал геймов {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
                           m["tover"] if side == "ТБ" else m["tunder"]))
-        dec = decide(cands)
+        dec = decide(calib_cands(self.db, cands))
         self.send(m, "ПРОГНОЗ", f"Идёт {stage}-й сет — прогноз наперёд:\n" + "\n".join(lines),
                   (mid, "ahead", stage), hot=False, top=dec_head(dec))
         if FORECASTS == "off":
@@ -3663,7 +3704,7 @@ class SportScanner:
             side = "ТБ" if tot[1] >= 0.5 else "ТМ"
             cands.append((f"тотал матча {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
                           m["tover"] if side == "ТБ" else m["tunder"]))
-        dec = decide(cands)
+        dec = decide(calib_cands(self.db, cands))
         self.send(m, "ПРОГНОЗ", title + "\n" + "\n".join(lines), (mid, "ahead", per), top=dec_head(dec))
         if FORECASTS == "off":
             return
@@ -4370,7 +4411,7 @@ class Scanner:
             side = "ТБ" if tot[1] >= 0.5 else "ТМ"
             cands.append((f"тотал {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
                           m["tover"] if side == "ТБ" else m["tunder"]))
-        dec = decide(cands)
+        dec = decide(calib_cands(self.db, cands))
         self.tg.send((dec_head(dec) + "\n" if dec else "") +
                      f"🔮 ⚽ ПРОГНОЗ · {minute}'\n{head}\n{m['league']}\n{title}\n" + "\n".join(lines), route="fb")
         tr = self.track.setdefault(mid, {})
