@@ -2611,7 +2611,7 @@ class TTScanner:
             return
         cand = (f"{nxt}-й сет — {t['t1'] if q >= 0.5 else t['t2']}", max(q, 1 - q), 2,
                 ("set", nxt, 1 if q >= 0.5 else 2), (so[0] if q >= 0.5 else so[1]) if so else None)
-        d = decide([cand], t["risky"])
+        d = decide([cand], t["risky"], self.db)
         if not d:
             return
         odd = f" @ {d['odd']}" if d.get("odd") else (odd_hint(d["p"]) if d["lvl"] != "ПРОПУСК" else "")
@@ -2669,11 +2669,11 @@ class TTScanner:
                               ("match", 1 if pr["match"] >= 0.5 else 2), t["p1"] if pr["match"] >= 0.5 else t["p2"],
                               pr["match"]))
             cands = dec_once(self.track.get(t["id"]), cands)
-            dec = decide(cands, t["risky"])
+            dec = decide(cands, t["risky"], self.db)
             short = False
             if TT_SHORT:
                 # коротко: что выбрать — следующий сет и тотал, у каждого своё решение
-                decs = [x for x in (decide([c], t["risky"]) for c in cands) if x]
+                decs = [x for x in (decide([c], t["risky"], self.db) for c in cands) if x]
                 rows = []
                 for d in decs:
                     odd = f" @ {d['odd']}" if d.get("odd") else ""
@@ -3585,7 +3585,53 @@ def dec_rule_refresh(db):
         DEC_RULE = new
 
 
-def decide(cands, risky=False):
+MKT_WIN, MKT_MIN, MKT_ROI = 80, 30, -0.05   # рынок в минусе (последние 80 подходящих, от 30) — решения по нему молча
+_MKT_CACHE = {}
+
+
+def mkt_type(label):
+    l = label.lower()
+    if l.startswith("🐶"):
+        return "андердог"
+    if "тотал" in l or "больше" in l or "меньше" in l:
+        return "тотал"
+    for w in ("сет", "период", "тайм"):
+        if w in l:
+            return w
+    return "исход"
+
+
+def mkt_stats(db):
+    """По каждому типу рынка: сколько подходящих ставок (кэф от 1.60 и value) и ROI на ставку 1.
+    Считаем и по ⚪ — чтобы рынок, отключённый за минус, мог сам вернуться, если начнёт заходить."""
+    c = _MKT_CACHE.get(id(db))
+    if c and time.time() - c[0] < 600:
+        return c[1]
+    res = {}
+    try:
+        rows = db.execute("SELECT label, p, odd, ok FROM dec_log WHERE odd IS NOT NULL ORDER BY ts DESC LIMIT 5000").fetchall()
+    except sqlite3.Error:
+        rows = []
+    for label, p, odd, ok in rows:
+        if not (odd and p and odd >= DEC_ODD_MIN and p * odd >= DEC_VALUE):
+            continue
+        r = res.setdefault(mkt_type(label), [0, 0, 0.0])
+        if r[0] >= MKT_WIN:
+            continue
+        r[0] += 1
+        r[1] += ok
+        r[2] += (odd - 1) if ok else -1
+    out = {k: (n, w / n, pf / n) for k, (n, w, pf) in res.items() if n}
+    _MKT_CACHE[id(db)] = (time.time(), out)
+    return out
+
+
+def mkt_muted(db, label):
+    st = mkt_stats(db).get(mkt_type(label))
+    return st if st and st[0] >= MKT_MIN and st[2] <= MKT_ROI else None
+
+
+def decide(cands, risky=False, db=None):
     """Одно решение на сообщение. Считаем двумя правилами сразу: «по выгоде кэфа» и «только по вероятности».
     В заголовок идёт то, что на дистанции зарабатывает больше; второе пишется молча для сравнения.
     cands: [(подпись, вероятность, исходов 2/3, ключ для проверки[, кэф Фонбета на этот выбор])]."""
@@ -3593,6 +3639,11 @@ def decide(cands, risky=False):
     d = _dec_one(cands, risky, DEC_RULE)
     if d:
         d["alt"] = _dec_one(cands, risky, other)
+        if db is not None and d["lvl"] != "ПРОПУСК":
+            st = mkt_muted(db, d["label"])
+            if st:
+                d["lvl"], d["why"] = "ПРОПУСК", (f"рынок «{mkt_type(d['label'])}» в минусе: {st[0]} ст., "
+                                                  f"заходит {st[1]:.0%}, ROI {st[2]:+.0%}")
     return d
 
 
@@ -3696,7 +3747,19 @@ def dec_summary(db):
              f"ROI {st[r][2] / st[r][0]:+.1%}" for r in ("ev", "p") if r in st and st[r][0] >= 5]
     if parts:
         out.append("Правила (🟢+🟡, ставка 1): " + " · ".join(parts))
+    mk = mkt_lines(db)
+    if mk:
+        out.append(mk)
     return out
+
+
+def mkt_lines(db):
+    st = [(k, v) for k, v in sorted(mkt_stats(db).items()) if v[0] >= 5]
+    if not st:
+        return ""
+    return "Рынки (кэф от 1.60, value, ставка 1): " + " · ".join(
+        f"{k} {n} ст., ROI {r:+.0%}" + (" ⛔ отключён" if n >= MKT_MIN and r <= MKT_ROI else
+                                       " (мало)" if n < MKT_MIN else "") for k, (n, a, r) in st)
 
 
 def sets_summary(tr, word, t1, t2, score):
@@ -4123,7 +4186,7 @@ class SportScanner:
                             ("match", 2 if f1 else 1), m["p2"] if f1 else m["p1"])))
         if tot:
             cands.append(tot2("тотал геймов", tot[0], tot[1], m["tover"], m["tunder"]))
-        dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)))
+        dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)), db=self.db)
         self.send(m, "ПРОГНОЗ", f"Идёт {stage}-й сет — прогноз наперёд:\n" + "\n".join(lines),
                   (mid, "ahead", stage), hot=False, top=dec_head(dec), quiet=is_quiet(dec))
         if FORECASTS == "off":
@@ -4233,7 +4296,7 @@ class SportScanner:
             cands[-1] = dg
         if tot:
             cands.append(tot2("тотал матча", tot[0], tot[1], m["tover"], m["tunder"]))
-        dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)))
+        dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)), db=self.db)
         self.send(m, "ПРОГНОЗ", title + "\n" + "\n".join(lines), (mid, "ahead", per), top=dec_head(dec), quiet=is_quiet(dec))
         if FORECASTS == "off":
             return
@@ -4950,7 +5013,7 @@ class Scanner:
             cands[-1] = dg
         if tot:
             cands.append(tot2("тотал", tot[0], tot[1], m["tover"], m["tunder"]))
-        dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)))
+        dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)), db=self.db)
         if not is_quiet(dec):
             self.tg.send((dec_head(dec) + "\n" if dec else "") +
                          f"🔮 ⚽ ПРОГНОЗ · {minute}'\n{head}\n{m['league']}\n{title}\n" + "\n".join(lines), route="fb")
@@ -5352,7 +5415,7 @@ class CyberScanner:
         if not cands:
             return
         cands = calib_cands(self.db, cands)
-        decs = [d for d in (decide([c]) for c in cands) if d]
+        decs = [d for d in (decide([c], db=self.db) for c in cands) if d]
         if not decs:
             return
         when = "старт" if stage == 1 else "перерыв"
