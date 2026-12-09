@@ -569,6 +569,14 @@ class Telegram:
             except urllib.error.HTTPError as e:
                 if e.code == 409:          # другой экземпляр сканера тоже слушает бота
                     self.err = "409: сканер запущен дважды? Закройте лишний"
+                    if time.time() - getattr(self, "warn409", 0) > 3600 and self.cfg.get("chat_id"):
+                        self.warn409 = time.time()
+                        try:
+                            self.api("sendMessage", chat_id=self.cfg["chat_id"],
+                                     text="⚠️ Сканер запущен ДВАЖДЫ (например, ещё и на iPhone в a-Shell) — "
+                                          "поэтому сообщения приходят по два раза. Остановите лишний.")
+                        except Exception:
+                            pass
                 time.sleep(10)
             except Exception:
                 time.sleep(5)
@@ -2092,6 +2100,8 @@ class TTScanner:
             if t["risky"]:
                 stake = round(stake / 2)
             sel = "П1" if edge > 0 else "П2"
+            if self.db.execute("SELECT 1 FROM bets WHERE id=? AND market='ТТ Матч' LIMIT 1", (t["id"],)).fetchone():
+                return
             cur = self.db.execute("INSERT OR IGNORE INTO bets VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                   (time.time(), t["id"], f"🏓 {t['t1']} - {t['t2']}", "ТТ Матч", sel, "",
                                    odd, round(p, 4), round(ev, 1), stake, 0, 0, 0, odd, None, None, None, None))
@@ -3177,7 +3187,24 @@ def bot_answer(text, sc, tt):
     return "\n\n".join(parts[:4]) or "Не нашёл такой live-матч. Напишите «тт» или «футбол»."
 
 
+def single_instance():
+    """Второй экземпляр на этой же машине не запускаем — иначе все сообщения дублируются."""
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    f = open(os.path.join(DIR, "fonbet.lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("Сканер уже запущен на этой машине (например, как служба). Второй не запускаю.\n"
+              "Посмотреть: systemctl status scanner   Остановить службу: sudo systemctl stop scanner")
+        sys.exit(1)
+    return f
+
+
 def run():
+    _lock = single_instance()
     cfg, db = load_cfg(), db_open("football")
     tg = TGRouter(cfg)
     TG_REF[:] = [tg]
