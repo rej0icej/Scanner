@@ -2790,7 +2790,7 @@ class TTScanner:
             short = False
             if TT_SHORT:
                 # коротко: что выбрать — следующий сет и тотал, у каждого своё решение
-                decs = [x for x in (decide([c], t["risky"], self.db) for c in cands) if x]
+                decs = [x for x in (decide([c], t["risky"], self.db) for c in cands) if x and x["p"] >= COIN]
                 lg = league_key(t.get("league"))
                 for d in decs:
                     d["lg"] = lg
@@ -2906,8 +2906,15 @@ class TTScanner:
                 for k, (pl, w, _) in fut:
                     if k <= t["cur_no"]:
                         continue
-                    tr["sets"][k] = w                      # последний прогноз на этот сет
-                if pr.get("total"):
+                    if max(w, 1 - w) >= COIN:
+                        tr["sets"][k] = w                  # последний прогноз на этот сет
+                    else:
+                        tr["sets"].pop(k, None)            # почти 50/50 — не прогноз, итог не шлём
+                for d in decs:                             # ставка на сет (в т.ч. по ходу) — её и сверяем
+                    kk = tuple(d["key"])
+                    if kk[0] == "set":
+                        tr["sets"][kk[1]] = d["p"] if kk[2] == 1 else 1 - d["p"]
+                if pr.get("total") and max(pr["total"]["over"], 1 - pr["total"]["over"]) >= COIN:
                     tr["total"] = (pr["total"]["line"], pr["total"]["over"])
                 if not TT_NEXT_ONLY:
                     tr["match"] = pr["match"]
@@ -3161,7 +3168,7 @@ class TTScanner:
         if QUIET_SKIP and not dl:
             return              # по этому сету было только ⚪ — итог посчитан молча
         self.tg.send(f"{'✅' if ok else '❌'} 🏓 ИТОГ ПРОГНОЗА · {i}-й сет\n{t['t1']} – {t['t2']}\n"
-                     f"Сет {a}:{b} — взял {winner}. Прогноз был: {fav} {pct(pf)}" + "".join("\n" + x for x in dl), route="tt")
+                     f"Сет {a}:{b} — взял {winner}. Наш выбор: {fav} {pct(pf)}" + "".join("\n" + x for x in dl), route="tt")
 
     def track_final(self, t):
         """В конце матча: тотал очков, матч и сколько сетов угадано."""
@@ -4163,13 +4170,16 @@ def lad_report(db):
     return "\n".join(out)
 
 
+COIN = 0.53     # ниже — это монетка: такую «ставку» не показываем и итог по ней не шлём
+
+
 def dec_ident(key):
-    """Одна ставка на рынок в матче: тотал — один (линия меняется — берём последнюю), сет N — один."""
+    """Одна ставка на рынок в матче: тотал — один (линия меняется — берём последнюю), сет N — один
+    (ставка по ходу сета заменяет прогноз из перерыва — в итоге одна строка, без противоречий)."""
     key = tuple(key or ())
     if not key:
         return key
-    base = key[:2] if len(key) > 1 and isinstance(key[1], int) else key[:1]
-    return base + (("live",) if "live" in key else ())
+    return key[:2] if len(key) > 1 and isinstance(key[1], int) else key[:1]
 
 
 def dec_merge(old, new):
