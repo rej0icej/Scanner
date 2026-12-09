@@ -9,6 +9,7 @@ LIVE-сканер v6: линия Фонбета каждую секунду + с
   python3 fonbet_scanner.py test     — проверка: видит ли матчи + тест Telegram
   python3 fonbet_scanner.py          — запуск сканера
   python3 fonbet_scanner.py report   — заходы сигналов + ROI и CLV value-ставок (на бумаге)
+  python3 fonbet_scanner.py sets     — настольный теннис: чередование, «2 через 2», камбэки по своей базе
   В Telegram боту: «тт», «футбол» или имя игрока/команды — шансы прямо сейчас
 
 Сигналы: ГОЛ, УГЛОВЫЕ (серия угловых у не выигрывающей команды),
@@ -64,7 +65,11 @@ TT_ODDS = (1.30, 4.00)
 TT_MIN_POINTS = 18       # не считать value, пока в матче сыграно меньше очков
 TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель
 TT_RUN = 5               # СЕРИЯ: столько очков подряд
-TT_TG_KINDS = {"VALUE", "ПЕРЕЛОМ"}   # что слать в Telegram; СЕРИЯ и КАМБЭК — только на табло и в базу (это не ставки)
+TT_TG_KINDS = {"VALUE", "ПЕРЕЛОМ", "ХОД СЕТОВ"}   # что слать в Telegram; СЕРИЯ и КАМБЭК — только на табло и в базу (это не ставки)
+TT_HIST_K = 40           # ход сетов: «вес» модели против статистики базы (больше = осторожнее)
+TT_HIST_MIN = 25         # учитывать закономерность, только если в базе столько похожих случаев
+TT_HIST_MAX_ADJ = 0.15   # ход сетов меняет шанс на сет не больше чем на 15 п.п.
+TT_HIST_SIGNAL = 0.08    # сообщать «ХОД СЕТОВ», если поправка от 8 п.п.
 TT_RISKY = ["лига про", "setka", "tt cup", "win cup", "tt elite", "pro league", "кубок"]
 # =========================================================
 
@@ -294,6 +299,8 @@ def db_open():
         s1 INT, s2 INT, text TEXT);
     CREATE TABLE IF NOT EXISTS hlstats(ts REAL, id INT, minute INT, s1 INT, s2 INT, xg1 REAL, xg2 REAL,
         sot1 INT, sot2 INT, sh1 INT, sh2 INT, c1 INT, c2 INT, bc1 INT, bc2 INT);
+    CREATE TABLE IF NOT EXISTS tt_hist(id INTEGER PRIMARY KEY, ts REAL, league TEXT, risky INT,
+        t1 TEXT, t2 TEXT, seq TEXT, sets TEXT);
     CREATE TABLE IF NOT EXISTS bets(ts REAL, id INT, match TEXT, market TEXT, sel TEXT, line TEXT,
         odd REAL, p REAL, ev REAL, stake REAL, minute INT, s1 INT, s2 INT,
         close_odd REAL, fs1 INT, fs2 INT, result TEXT, pnl REAL, UNIQUE(id, market, sel, line));
@@ -766,13 +773,134 @@ def tt_parse(e, misc, kids, line):
             "p1": (fs.get(921) or {}).get("v"), "p2": (fs.get(923) or {}).get("v"), "sets_odds": sets_odds}
 
 
+def rel_seq(seq):
+    """'2212' -> 'AABA': A — кто взял 1-й сет."""
+    return "".join("A" if c == seq[0] else "B" for c in seq) if seq else ""
+
+
+def pattern_name(rel):
+    if len(rel) >= 3 and all(rel[i] != rel[i + 1] for i in range(len(rel) - 1)):
+        return "чередование"
+    if len(rel) >= 4 and rel[:4] in ("AABB",):
+        return "2 через 2"
+    if len(rel) >= 2 and len(set(rel)) == 1:
+        return "серия сетов"
+    return ""
+
+
+class SetHistory:
+    """Своя статистика хода сетов: закономерности (чередование, 2 через 2, камбэки) и привычки игроков."""
+
+    def __init__(self, db):
+        self.db = db
+        self.pat = {}       # (risky, префикс) -> [следующий взял A, всего]
+        self.base = {}      # (risky, длина) -> [A, всего] — «обычно» для сравнения
+        self.pl = {}        # игрок -> {"W": [взял след., всего], "L": [...], "all": [сетов взял, всего]}
+        self.h2h = {}       # (игрок, игрок) -> [побед 1-го, всего]
+        self.n = 0
+        for risky, t1, t2, seq in db.execute("SELECT risky, t1, t2, seq FROM tt_hist"):
+            self._count(bool(risky), t1, t2, seq)
+
+    def _count(self, risky, t1, t2, seq):
+        if len(seq) < 3:
+            return
+        self.n += 1
+        rel = rel_seq(seq)
+        for k in range(1, len(rel)):
+            for key, nxt in (((risky, rel[:k]), rel[k]),):
+                c = self.pat.setdefault(key, [0, 0])
+                c[0] += nxt == "A"
+                c[1] += 1
+            b = self.base.setdefault((risky, k), [0, 0])
+            b[0] += rel[k] == "A"
+            b[1] += 1
+        for name, me in ((t1, "1"), (t2, "2")):
+            d = self.pl.setdefault(name, {"W": [0, 0], "L": [0, 0], "all": [0, 0]})
+            for i, c in enumerate(seq):
+                d["all"][0] += c == me
+                d["all"][1] += 1
+                if i:
+                    r = d["W" if seq[i - 1] == me else "L"]
+                    r[0] += c == me
+                    r[1] += 1
+        key = tuple(sorted((t1, t2)))
+        h = self.h2h.setdefault(key, [0, 0])
+        h[0] += (seq.count("1") > seq.count("2")) == (t1 == key[0])
+        h[1] += 1
+
+    def add(self, t, risky, league):
+        seq = "".join("1" if a > b else "2" for a, b in t["done"])
+        if len(seq) < 3 or max(seq.count("1"), seq.count("2")) < 3:
+            return
+        cur = self.db.execute("INSERT OR IGNORE INTO tt_hist VALUES(?,?,?,?,?,?,?,?)",
+                              (t["id"], time.time(), league, int(risky), t["t1"], t["t2"], seq,
+                               " ".join(f"{a}-{b}" for a, b in t["done"])))
+        if cur.rowcount:
+            self._count(risky, t["t1"], t["t2"], seq)
+
+    def adjust(self, t, risky):
+        """Поправка к шансу 1-го игрока взять текущий сет + объяснения (по закономерностям базы)."""
+        seq = "".join("1" if a > b else "2" for a, b in t["done"])
+        if not seq:
+            return 0.0, []
+        adj, why = 0.0, []
+        rel = rel_seq(seq)
+        c, b = self.pat.get((risky, rel)), self.base.get((risky, len(rel)))
+        if c and b and c[1] >= TT_HIST_MIN and b[1]:
+            rate, usual = c[0] / c[1], b[0] / b[1]
+            w = c[1] / (c[1] + TT_HIST_K)
+            d = (rate - usual) * w * (1 if seq[0] == "1" else -1)
+            adj += d
+            who = t["t1"] if seq[0] == "1" else t["t2"]
+            other = t["t2"] if seq[0] == "1" else t["t1"]
+            pn = pattern_name(rel)
+            sur = lambda n: str(n).split()[0]
+            why.append(f"ход сетов {'-'.join(sur(t['t1']) if x == '1' else sur(t['t2']) for x in seq)}"
+                       f"{' (' + pn + ')' if pn else ''}: в базе {c[1]} таких матчей, следующий сет брал "
+                       f"{who} в {pct(rate)} (обычно {pct(usual)}), {other} — в {pct(1 - rate)}")
+        last = seq[-1]
+        for name, me, sign in ((t["t1"], "1", 1), (t["t2"], "2", -1)):
+            d = self.pl.get(name)
+            if not d:
+                continue
+            kind = "W" if last == me else "L"
+            r, a = d[kind], d["all"]
+            if r[1] >= TT_HIST_MIN // 2 and a[1]:
+                rate, usual = r[0] / r[1], a[0] / a[1]
+                w = r[1] / (r[1] + TT_HIST_K)
+                adj += sign * (rate - usual) * w * 0.5     # половина: частично то же, что и ход сетов
+                what = "после выигранного сета" if kind == "W" else "после проигранного сета (камбэк)"
+                why.append(f"{name} {what} берёт следующий в {pct(rate)} (всего сетов берёт {pct(usual)}, "
+                           f"случаев {r[1]})")
+        h = self.h2h.get(tuple(sorted((t["t1"], t["t2"]))))
+        if h and h[1]:
+            first = tuple(sorted((t["t1"], t["t2"])))[0]
+            why.append(f"личные встречи в базе: {first} выиграл {h[0]} из {h[1]}")
+        return max(-TT_HIST_MAX_ADJ, min(TT_HIST_MAX_ADJ, adj)), why
+
+
+def p_for_set(target):
+    lo, hi = 0.2, 0.8
+    for _ in range(25):
+        mid = (lo + hi) / 2
+        if tt_set_prob(0, 0, mid) < target:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
 def tt_prob_line(t):
     pr = t.get("pr")
     if not pr:
         return ""
     note = "" if pr["known"] else " (без кэфов до матча — грубее)"
+    hist = ""
+    if pr.get("adj"):
+        hist = (f"\nХод сетов: модель {'+' if pr['adj'] > 0 else '−'}{abs(pr['adj']) * 100:.0f} п.п. "
+                f"{t['t1']} (итог выше — вместе с кэфом Фонбета)")
     return (f"Шанс взять {t['cur_no']}-й сет: {t['t1']} {pct(pr['set'])} · {t['t2']} {pct(1 - pr['set'])}\n"
-            f"Шанс выиграть матч: {t['t1']} {pct(pr['match'])} · {t['t2']} {pct(1 - pr['match'])}{note}")
+            f"Шанс выиграть матч: {t['t1']} {pct(pr['match'])} · {t['t2']} {pct(1 - pr['match'])}{note}{hist}")
 
 
 class TTScanner:
@@ -781,6 +909,8 @@ class TTScanner:
         self.last, self.cool, self.runs, self.open = {}, {}, {}, {}
         self.p0 = {}         # id -> сила игрока по кэфам до матча (считаем один раз)
         self.lows = {}       # (id, сет) -> минимальный шанс на сет у каждого игрока
+        self.hist = SetHistory(db)
+        self.adj = {}        # (id, сет) -> (поправка, объяснения, p с поправкой)
 
     def segments(self, line):
         roots = {i for i, s_ in line.sports.items() if "настольный теннис" in str(s_.get("name", "")).lower()}
@@ -872,14 +1002,35 @@ class TTScanner:
         pa = sum(a for a, b in t["done"]) + t["cur"][0]
         pb = sum(b for a, b in t["done"]) + t["cur"][1]
         p = (TT_PRIOR * p0 + pa) / (TT_PRIOR + pa + pb)
-        cur = tt_set_prob(*t["cur"], p)
+        adj, why, pc = self.set_adjust(t, p)
+        cur = tt_set_prob(*t["cur"], pc)
         match = tt_match_prob(t["s1"], t["s2"], cur, tt_set_prob(0, 0, p))
         so = t["sets_odds"].get(t["cur_no"])
         if so:
             cur = BLEND * cur + (1 - BLEND) * (1 / so[0]) / (1 / so[0] + 1 / so[1])
         if t["p1"] and t["p2"]:
             match = BLEND * match + (1 - BLEND) * (1 / t["p1"]) / (1 / t["p1"] + 1 / t["p2"])
-        return {"set": cur, "match": match, "point": p, "known": t["id"] in self.p0}
+        return {"set": cur, "match": match, "point": p, "known": t["id"] in self.p0, "adj": adj, "why": why}
+
+    def set_adjust(self, t, p):
+        """Поправка на ход сетов — считаем один раз в начале сета и держим до его конца."""
+        key = (t["id"], t["cur_no"])
+        if key not in self.adj:
+            if len(self.adj) > 3000:
+                self.adj.clear()
+            adj, why = self.hist.adjust(t, t["risky"])
+            pc = p
+            if adj:
+                s0 = tt_set_prob(0, 0, p)
+                pc = p_for_set(max(0.03, min(0.97, s0 + adj)))
+            self.adj[key] = (adj, why, pc - p)
+            if abs(adj) >= TT_HIST_SIGNAL and max(t["cur"]) <= 3:
+                fav = t["t1"] if adj > 0 else t["t2"]
+                self.send(t, "ХОД СЕТОВ", f"Статистика базы за {fav}: {'+' if adj > 0 else '−'}"
+                          f"{abs(adj) * 100:.0f} п.п. к шансу взять {t['cur_no']}-й сет\n• " + "\n• ".join(why),
+                          (t["id"], "hist", t["cur_no"]))
+        adj, why, dp = self.adj[key]
+        return adj, why, min(0.95, max(0.05, p + dp))
 
     def swing(self, t):
         """ПЕРЕЛОМ: игрок был аутсайдером сета (<= 40%), а стал фаворитом (>= 65%)."""
@@ -920,7 +1071,7 @@ class TTScanner:
             self.p0[t["id"]] = self.market_p(t)
         p0 = self.p0[t["id"]]          # стартовая сила игрока — по кэфам до начала матча
         p = (TT_PRIOR * p0 + pa) / (TT_PRIOR + pa + pb)
-        cur = tt_set_prob(*t["cur"], p)
+        cur = tt_set_prob(*t["cur"], self.set_adjust(t, p)[2])
         fresh = tt_set_prob(0, 0, p)
         return {"p": p, "p0": p0, "cur": cur, "next": fresh, "match": tt_match_prob(t["s1"], t["s2"], cur, fresh)}
 
@@ -976,10 +1127,13 @@ class TTScanner:
                 self._settle(t, f"ТТ Сет{i}", a > b)
         if t["fin"] and not prev["fin"]:
             self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
+            self.hist.add(t, t.get("risky", False), t.get("league", ""))
 
     def settle_match(self, t):
         if t["s1"] != t["s2"] and max(t["s1"], t["s2"]) >= 3:
             self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
+        self.hist.add(t, t.get("risky", False), t.get("league", ""))
+        self.p0.pop(t["id"], None)
 
 
 # ---------------------- сигналы ----------------------
@@ -1285,7 +1439,8 @@ def bot_answer(text, sc, tt):
         if q in (t["t1"] + " " + t["t2"]).lower() and t.get("started") and not t.get("fin"):
             sets = " ".join(f"{a}-{b}" for a, b in t["done"])
             parts.append(f"🏓 {t['t1']} – {t['t2']}\n{t['league']}\nсеты {t['s1']}:{t['s2']} ({sets}) · "
-                         f"{t['cur_no']}-й сет {t['cur'][0]}:{t['cur'][1]}\n" + tt_prob_line(t))
+                         f"{t['cur_no']}-й сет {t['cur'][0]}:{t['cur'][1]}\n" + tt_prob_line(t)
+                         + "".join("\n• " + w for w in t["pr"].get("why", [])))
     return "\n\n".join(parts[:4]) or "Не нашёл такой live-матч. Напишите «тт» или «футбол»."
 
 
@@ -1556,6 +1711,26 @@ def hl_probe2():
     print("Сохранено в hl_probe2.json")
 
 
+def sets_report():
+    db = db_open()
+    h = SetHistory(db)
+    print(f"Матчей настольного тенниса в базе: {h.n}")
+    if not h.n:
+        print("Пока пусто: база копится, пока работает сканер (каждый законченный матч).")
+        return
+    for risky, title in ((True, "Лиги с риском договорных (Лига Про и т.п.)"), (False, "Остальные лиги")):
+        rows = [(k[1], v) for k, v in h.pat.items() if k[0] == risky and v[1] >= 10]
+        if not rows:
+            continue
+        print(f"\n{C['B']}{title}{C['x']}")
+        print("Ход сетов → следующий сет берёт A (кто взял 1-й)   [обычно]")
+        for pre, (a, n) in sorted(rows, key=lambda x: (len(x[0]), x[0])):
+            b = h.base.get((risky, len(pre)), [0, 1])
+            pn = pattern_name(pre)
+            print(f"  {pre:<5} {pn:<13} A {a / n * 100:4.0f}%  из {n:<5} [{b[0] / b[1] * 100:.0f}%]")
+    print("\nЕсли % у хода сетов почти равен «обычно», закономерности нет. Разница от 8–10 п.п. на 100+ матчах — уже интересно.")
+
+
 def dump_tt():
     """Разведка настольного тенниса: сырые данные 3 live-матчей (счёт, сеты, кэфы, подсобытия)."""
     feed, line = Feed(), Line()
@@ -1598,6 +1773,6 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     apply_cfg()
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt}.get(cmd, run)()
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "sets": sets_report}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
