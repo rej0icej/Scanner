@@ -249,7 +249,7 @@ def emit(text):
         LOG.append(f"{datetime.now():%H:%M} {text}")
         print("\a", end="", flush=True)
     else:
-        print("\a" + text)
+        print(("\a" if sys.stdout.isatty() else "") + text)   # в журнале сервера без звукового символа
 
 
 def pct(x):
