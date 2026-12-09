@@ -72,6 +72,9 @@ TT_MIN_POINTS = 18       # не считать value, пока в матче с�
 TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель
 TT_RUN = 5               # СЕРИЯ: столько очков подряд
 SPORTS_ON = {"hockey": True, "tennis": True}   # хоккей и большой теннис (бета)
+# Большой теннис: только эти турниры (все покрытия, одиночки и пары). Пусто () — все турниры.
+TENNIS_ONLY = ("atp", "wta", "challenger", "челлендж", "атп", "вта")
+TENNIS_SKIP = ("itf", "итф", "utr", "exhibition", "выставоч")
 ROUTE_NAMES = {"fb": "⚽ футбол", "tt": "🏓 настольный теннис", "hockey": "🏒 хоккей", "tennis": "🎾 большой теннис",
                "hot": "🔥 только важное (копия)"}
 SPORT_ROUTES = ("fb", "tt", "hockey", "tennis")   # у каждого может быть свой бот
@@ -1963,8 +1966,12 @@ class SportScanner:
 
     def segments(self, line):
         roots = {i for i, x in line.sports.items() if str(x.get("name", "")).strip().lower() == self.root}
-        return {i: str(x.get("name", "")) for i, x in line.sports.items() if x.get("parentId") in roots
+        segs = {i: str(x.get("name", "")) for i, x in line.sports.items() if x.get("parentId") in roots
                 and not any(w in str(x.get("name", "")).lower() for w in SKIP_WORDS)}
+        if self.sport == "tennis" and TENNIS_ONLY:
+            segs = {i: n for i, n in segs.items() if any(w in n.lower() for w in TENNIS_ONLY)
+                    and not any(w in n.lower() for w in TENNIS_SKIP)}
+        return segs
 
     def parse(self, e, misc, line, live, league):
         fs = line.factors.get(e["id"], {})
