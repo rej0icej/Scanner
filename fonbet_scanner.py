@@ -1596,6 +1596,7 @@ class SetHistory:
         self.base = {}      # (risky, длина) -> [A, всего] — «обычно» для сравнения
         self.pl = {}        # игрок -> {"W": [взял след., всего], "L": [...], "all": [сетов взял, всего]}
         self.h2h = {}       # (игрок, игрок) -> [побед 1-го, всего]
+        self.ppat = {}      # (игрок, его ход последних сетов В/П) -> [взял следующий, всего] — лесенка игрока
         self.n = 0
         self.elo, self.nsets = {}, {}
         self.lpat = {}      # (лига, префикс A/B) -> [следующий взял A, всего] — у каждой лиги своя статистика
@@ -1694,6 +1695,12 @@ class SetHistory:
             b[0] += rel[k] == "A"
             b[1] += 1
         for name, me in ((t1, "1"), (t2, "2")):
+            for i in range(1, len(seq)):                   # лесенка самого игрока: его В/П перед сетом
+                mine = "".join("В" if c == me else "П" for c in seq[:i])
+                for dep in range(1, min(PL_DEPTH, i) + 1):
+                    r = self.ppat.setdefault((name, mine[-dep:]), [0, 0])
+                    r[0] += seq[i] == me
+                    r[1] += 1
             d = self.pl.setdefault(name, {"W": [0, 0], "L": [0, 0], "all": [0, 0]})
             for i, c in enumerate(seq):
                 d["all"][0] += c == me
@@ -1753,9 +1760,13 @@ class SetHistory:
                        f"{' (' + pn + ')' if pn else ''}: {where} {c[1]} таких матчей, следующий сет брал "
                        f"{who} в {pct(rate)} (обычно {pct(usual)}), {other} — в {pct(1 - rate)}")
         last = seq[-1]
+        padj, pwhy = self.player_ladder(t)
+        adj += padj
+        why += [f"лесенка игрока: {x}" for x in pwhy]
+        done_pl = {x.split(" после")[0] for x in pwhy}
         for name, me, sign in ((t["t1"], "1", 1), (t["t2"], "2", -1)):
             d = self.pl.get(name)
-            if not d:
+            if not d or str(name).split()[0] in done_pl:     # своя лесенка уже учтена
                 continue
             kind = "W" if last == me else "L"
             r, a = d[kind], d["all"]
@@ -1771,6 +1782,30 @@ class SetHistory:
             first = tuple(sorted((t["t1"], t["t2"])))[0]
             why.append(f"личные встречи в базе: {first} выиграл {h[0]} из {h[1]}")
         return max(-maxadj, min(maxadj, adj)), why
+
+    def player_pat(self, name, mine):
+        """Самая длинная лесенка игрока (до PL_DEPTH сетов), по которой есть от PL_MIN его матчей."""
+        for dep in range(min(PL_DEPTH, len(mine)), 0, -1):
+            r = self.ppat.get((name, mine[-dep:]))
+            if r and r[1] >= PL_MIN:
+                return mine[-dep:], r
+        return None, None
+
+    def player_ladder(self, t):
+        """По каждому игроку — его собственная история: после такого же своего хода сетов брал ли следующий."""
+        seq = "".join("1" if a > b else "2" for a, b in t["done"])
+        if not seq:
+            return 0.0, []
+        adj, out = 0.0, []
+        for name, me, sign in ((t["t1"], "1", 1), (t["t2"], "2", -1)):
+            mine = "".join("В" if c == me else "П" for c in seq)
+            pat, r = self.player_pat(name, mine)
+            if not r:
+                continue
+            rate = r[0] / r[1]
+            adj += sign * (rate - 0.5) * r[1] / (r[1] + TT_HIST_K) * 0.5
+            out.append(f"{str(name).split()[0]} после своих {pat}: брал следующий {r[0]} из {r[1]} ({pct(rate)})")
+        return max(-PL_MAX_ADJ, min(PL_MAX_ADJ, adj)), out
 
     def ladder(self, t):
         """Лесенка: после такого же хода сетов в этой лиге — кто брал следующий (для строки в прогнозе)."""
@@ -1817,6 +1852,7 @@ class SetHistory:
             f"Лесенки: пока мало матчей в базе (нужно от {TT_LEAGUE_MIN} в лиге)."
 
 
+PL_DEPTH, PL_MIN, PL_MAX_ADJ = 3, 8, 0.08   # лесенка игрока: до 3 прошлых сетов, от 8 его случаев
 TT_LEAGUE_MIN = 20       # своя статистика лиги — от стольких матчей с таким же ходом сетов
 TT_LEAGUE_STRONG = 60    # от стольких — лесенке лиги можно сильнее сдвигать шанс
 TT_LEAGUE_MAX_ADJ = 0.25
@@ -2882,6 +2918,9 @@ class TTScanner:
                 lad = self.hist.ladder(t)
                 if lad:
                     rows.append(lad)
+                _, plad = self.hist.player_ladder(t)
+                if plad:
+                    rows.append("🪜 По игрокам (В — взял сет, П — проиграл): " + " · ".join(plad))
                 text = (f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, идёт {t['cur_no']}-й"
                         + (" · ⚠️ договорные" if t["risky"] else "") + "\n" + "\n".join(rows))
                 sline, sgo = streak_state(self.db)
