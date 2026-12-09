@@ -1986,7 +1986,7 @@ class TTScanner:
         roots = {i for i, s_ in line.sports.items() if "настольный теннис" in str(s_.get("name", "")).lower()}
         return {i: str(s_.get("name", "")) for i, s_ in line.sports.items() if s_.get("parentId") in roots}
 
-    def send(self, t, kind, text, key):
+    def send(self, t, kind, text, key, top=""):
         if time.time() - self.cool.get(key, 0) < COOLDOWN:
             return False
         self.cool[key] = time.time()
@@ -2007,7 +2007,9 @@ class TTScanner:
                 pass
             else:
                 note = "" if hot or kind in ("ПРОГНОЗ", "ОБУЧЕНИЕ") else "\nℹ️ Для сведения, не совет на ставку"
-                self.tg.send(f"{'🔥 ВАЖНО · ' if hot else ''}🏓 {kind}\n{head}\n{t['league']}{risky}\n{text}"
+                if kind == "VALUE" and not top:
+                    top = "🟡 ОСТОРОЖНО (лига с риском договорных)" if t["risky"] else "🟢 БРАТЬ"
+                self.tg.send((f"{top}\n" if top else "") + f"{'🔥 ВАЖНО · ' if hot else ''}🏓 {kind}\n{head}\n{t['league']}{risky}\n{text}"
                              + (f"\n{pl}" if pl and kind not in ("ПРОГНОЗ", "ОБУЧЕНИЕ") else "") + note, route="tt")
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (time.time(), t["id"], "ТТ " + kind, "", t["cur_no"], t["s1"], t["s2"], text))
@@ -2321,9 +2323,26 @@ class TTScanner:
             hot = abs(nxt - 0.5) >= 0.15 or abs(pr.get("adj") or 0) >= TT_HIST_SIGNAL
             text = (f"Идёт {t['cur_no']}-й сет — прогноз наперёд:\n" + tt_ahead_line(t)
                     + "".join("\n• " + w for w in (pr.get("why") or [])))
-            if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else "")) \
+            cands = []
+            for k, (pl, w, _) in fut:
+                cands.append((f"{k}-й сет — {t['t1'] if w >= 0.5 else t['t2']}", max(w, 1 - w), 2,
+                              ("set", k, 1 if w >= 0.5 else 2)))
+            if pr.get("total"):
+                T = pr["total"]
+                side = "ТБ" if T["over"] >= 0.5 else "ТМ"
+                try:
+                    cands.append((f"тотал очков {side} {float(T['line']):g}", max(T["over"], 1 - T["over"]), 2,
+                                  ("tot", float(T["line"]), side)))
+                except (TypeError, ValueError):
+                    pass
+            cands.append((f"матч — {t['t1'] if pr['match'] >= 0.5 else t['t2']}", max(pr["match"], 1 - pr["match"]), 2,
+                          ("match", 1 if pr["match"] >= 0.5 else 2)))
+            dec = decide(cands, t["risky"])
+            if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""), top=dec_head(dec)) \
                     and TT_TG_KINDS is not None and "ПРОГНОЗ" in TT_TG_KINDS and FORECASTS != "off":
                 tr = self.track.setdefault(t["id"], {"sets": {}, "n": 0, "ok": 0})
+                if dec:
+                    tr.setdefault("dec", []).append(dec)
                 for k, (pl, w, _) in fut:
                     tr["sets"][k] = w                      # последний прогноз на этот сет
                 if pr.get("total"):
@@ -2512,7 +2531,9 @@ class TTScanner:
             self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
                             (t["s1"], t["s2"], "WIN" if win else "LOSE", round(pnl, 2), rowid))
             if not self.learn.muted("ТТ Сет" if market.startswith("ТТ Сет") else market):
-                self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({market}): {pnl:+.0f}", route="tt")
+                was = "🟡 ОСТОРОЖНО" if t.get("risky") else "🟢 БРАТЬ"
+                self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({market}): {pnl:+.0f}\n"
+                             f"Решение было: {was} → {'✅ зашло' if win else '❌ не зашло'}", route="tt")
 
     def learn_resolve(self, t):
         if t["s1"] != t["s2"] and max(t["s1"], t["s2"]) >= 3:
@@ -2541,7 +2562,12 @@ class TTScanner:
     def track_set(self, t, i, a, b):
         """Итог прогноза на сет: прошло или нет — сразу, как сет закончился."""
         tr = self.track.get(t["id"])
-        if not tr or i not in tr["sets"]:
+        if not tr:
+            return
+        dl = dec_report(self.db, tr, {"set": {j: (1 if x > y else 2) for j, (x, y) in enumerate(t["done"], start=1)}})
+        if i not in tr["sets"]:
+            if dl:
+                self.tg.send(f"🏓 ИТОГ · {i}-й сет {a}:{b}\n{t['t1']} – {t['t2']}\n" + "\n".join(dl), route="tt")
             return
         w = tr["sets"].pop(i)
         fav, pf = (t["t1"], w) if w >= 0.5 else (t["t2"], 1 - w)
@@ -2551,7 +2577,7 @@ class TTScanner:
         tr["ok"] += ok
         tr.setdefault("log", []).append(f"{'✅' if ok else '❌'} {i}-й сет {a}:{b} — {winner} (прогноз {fav} {pct(pf)})")
         self.tg.send(f"{'✅' if ok else '❌'} 🏓 ИТОГ ПРОГНОЗА · {i}-й сет\n{t['t1']} – {t['t2']}\n"
-                     f"Сет {a}:{b} — взял {winner}. Прогноз был: {fav} {pct(pf)}", route="tt")
+                     f"Сет {a}:{b} — взял {winner}. Прогноз был: {fav} {pct(pf)}" + "".join("\n" + x for x in dl), route="tt")
 
     def track_final(self, t):
         """В конце матча: тотал очков, матч и сколько сетов угадано."""
@@ -2576,6 +2602,12 @@ class TTScanner:
             fav, pf = (t["t1"], m) if m >= 0.5 else (t["t2"], 1 - m)
             winner = t["t1"] if t["s1"] > t["s2"] else t["t2"]
             lines.append(f"{'✅' if winner == fav else '❌'} Матч: прогноз {fav} {pct(pf)} — выиграл {winner}")
+        facts = {"final": True, "set": {j: (1 if x > y else 2) for j, (x, y) in enumerate(t["done"], start=1)},
+                 "match": 1 if t["s1"] > t["s2"] else 2, "tot": pts if len(t["done"]) == t["s1"] + t["s2"] else None}
+        dl = dec_report(self.db, tr, facts)
+        if dl:
+            lines += ["Решения по этому матчу:"] + dl
+        lines += dec_summary(self.db)
         self.tg.send("\n".join(lines), route="tt")
 
     def settle_match(self, t):
@@ -2711,6 +2743,84 @@ def src_stat(db, src, ok):
     db.execute("CREATE TABLE IF NOT EXISTS src_stat(src TEXT PRIMARY KEY, n INT, ok INT)")
     db.execute("INSERT INTO src_stat VALUES(?,1,?) ON CONFLICT(src) DO UPDATE SET n=n+1, ok=ok+excluded.ok",
                (src, int(ok)))
+
+
+DEC_TAKE = {2: 0.65, 3: 0.55}     # 🟢 БРАТЬ: шанс выбора от 65% (2 исхода) / 55% (3 исхода)
+DEC_CARE = {2: 0.57, 3: 0.47}     # 🟡 ОСТОРОЖНО: от 57% / 47%; ниже — ⚪ ПРОПУСК
+DEC_ICON = {"БРАТЬ": "🟢 БРАТЬ", "ОСТОРОЖНО": "🟡 ОСТОРОЖНО", "ПРОПУСК": "⚪ ПРОПУСК"}
+
+
+def decide(cands, risky=False):
+    """Одно решение на сообщение: из всех вариантов прогноза берём самый уверенный.
+    cands: [(подпись, вероятность, исходов 2/3, ключ для проверки)]."""
+    cands = [c for c in cands if c and c[1] is not None]
+    if not cands:
+        return None
+    label, p, n, key = max(cands, key=lambda c: c[1] - DEC_TAKE[c[2]])
+    lvl = "БРАТЬ" if p >= DEC_TAKE[n] else "ОСТОРОЖНО" if p >= DEC_CARE[n] else "ПРОПУСК"
+    if risky and lvl == "БРАТЬ":
+        lvl = "ОСТОРОЖНО"            # лига с риском договорных — не больше «осторожно»
+    return {"lvl": lvl, "label": label, "p": p, "key": key, "risky": risky}
+
+
+def dec_head(d):
+    if not d:
+        return ""
+    if d["lvl"] == "ПРОПУСК":
+        return f"⚪ ПРОПУСК — явного перевеса нет (лучшее: {d['label']} {pct(d['p'])})"
+    return f"{DEC_ICON[d['lvl']]}: {d['label']} ({pct(d['p'])})" + (" · лига с риском договорных" if d.get("risky") else "")
+
+
+def dec_resolve(d, f):
+    """Зашло ли решение по уже известным фактам: True/False, None — не сыграло, "wait" — ещё рано."""
+    k, fin = d["key"], f.get("final")
+    wait = None if fin else "wait"
+    t = k[0]
+    if t == "set":
+        v = (f.get("set") or {}).get(k[1])
+        return (v == k[2]) if v else wait
+    if t in ("per3", "p15"):
+        v = (f.get("per") or {}).get(k[1])
+        if not v:
+            return wait
+        return res3(v[0] - v[1]) == k[2] if t == "per3" else (v[0] + v[1] >= 2) == k[2]
+    if t in ("h2", "h215"):
+        v = f.get("h2")
+        if not v:
+            return wait
+        return res3(v[0] - v[1]) == k[1] if t == "h2" else (v[0] + v[1] >= 2) == k[1]
+    if t in ("m3", "match"):
+        v = f.get(t)
+        return (v == k[1]) if v is not None else wait
+    if t == "tot":
+        v = f.get("tot")
+        return ((v > k[1]) == (k[2] == "ТБ")) if v is not None else wait
+    if t == "goal10":
+        v = f.get("goal10")
+        return v if v is not None else wait
+    return wait
+
+
+def dec_report(db, tr, facts, title="Решение"):
+    """Строки «Решение: 🟢 БРАТЬ — … → ✅» по всем решениям, исход которых уже известен."""
+    out, keep = [], []
+    for d in tr.get("dec", []):
+        ok = dec_resolve(d, facts)
+        if ok == "wait":
+            keep.append(d)
+            continue
+        res = "➖ не сыграло" if ok is None else ("✅ зашло" if ok else "❌ не зашло")
+        out.append(f"{title}: {DEC_ICON[d['lvl']]}: {d['label']} ({pct(d['p'])}) → {res}")
+        if ok is not None:
+            src_stat(db, "Решение " + d["lvl"], ok)
+    tr["dec"] = keep
+    return out
+
+
+def dec_summary(db):
+    acc = [(lv, *src_acc(db, "Решение " + lv)) for lv in ("БРАТЬ", "ОСТОРОЖНО", "ПРОПУСК")]
+    acc = [f"{DEC_ICON[lv]} {a:.0%} ({n})" for lv, a, n in acc if a is not None and n >= 5]
+    return ["Точность решений за всё время: " + " · ".join(acc)] if acc else []
 
 
 def sets_summary(tr, word, t1, t2, score):
@@ -2984,7 +3094,7 @@ class SportScanner:
         m["minute"] = (hockey_minute(misc, parts) if live else 0) if self.sport == "hockey" else None
         return m
 
-    def send(self, m, kind, text, key, hot=False):
+    def send(self, m, kind, text, key, hot=False, top=""):
         if time.time() - self.cool.get(key, 0) < COOLDOWN:
             return
         self.cool[key] = time.time()
@@ -2996,8 +3106,10 @@ class SportScanner:
         r2 = lambda v: round(v, 2) if v else "-"
         odds = f"\nП1 {r2(m['p1'])}" + (f" · X {r2(m['x'])}" if m["x"] else "") + f" · П2 {r2(m['p2'])}" \
             + (f" · ТБ{m['tline']} {m['tover']} / ТМ {m['tunder']}" if m["tline"] else "")
+        if kind == "VALUE" and not top:
+            top = "🟢 БРАТЬ"
         if not AHEAD_ONLY or kind in ("ПРОГНОЗ", "VALUE"):
-            self.tg.send(f"{'🔥 ВАЖНО · ' if hot else ''}{self.icon} {kind}{when}\n{head}\n{m['league']}\n{text}{odds}",
+            self.tg.send((f"{top}\n" if top else "") + f"{'🔥 ВАЖНО · ' if hot else ''}{self.icon} {kind}{when}\n{head}\n{m['league']}\n{text}{odds}",
                          route=self.sport)
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (time.time(), m["id"], kind, "", m.get("minute"), m["s1"], m["s2"], text[:500]))
@@ -3066,8 +3178,13 @@ class SportScanner:
                 tr["ok"] += winner == fav
                 tr.setdefault("log", []).append(f"{'✅' if winner == fav else '❌'} {k}-й сет{g} — {winner} "
                                                 f"(прогноз {fav} {pct(pf)})")
+                tr.setdefault("setw", {})[k] = 1 if won1 else 2
+                dl = dec_report(self.db, tr, {"set": tr["setw"]})
                 self.tg.send(f"{'✅' if winner == fav else '❌'} 🎾 ИТОГ ПРОГНОЗА · {k}-й сет\n{m['t1']} – {m['t2']}\n"
-                             f"Сет{g} — взял {winner}. Прогноз был: {fav} {pct(pf)}", route=self.sport)
+                             f"Сет{g} — взял {winner}. Прогноз был: {fav} {pct(pf)}" + "".join("\n" + x for x in dl),
+                             route=self.sport)
+            else:
+                tr.setdefault("setw", {})[k] = 1 if a > prev["s1"] else 2
         if m["fin"] or max(a, b) >= need:
             self.ahead_final(m)
             return
@@ -3108,11 +3225,21 @@ class SportScanner:
             lines.append(f"Тотал геймов матча: ждём ~{r['mean']:.0f}")
         fut = r["sets"]
         hot = bool(fut) and abs(min(fut.items())[1][1] - 0.5) >= 0.15
+        cands = [(f"{k}-й сет — {m['t1'] if w >= 0.5 else m['t2']}", max(w, 1 - w), 2, ("set", k, 1 if w >= 0.5 else 2))
+                 for k, (pl, w) in fut.items()]
+        cands.append((f"матч — {m['t1'] if r['match'] >= 0.5 else m['t2']}", max(r["match"], 1 - r["match"]), 2,
+                      ("match", 1 if r["match"] >= 0.5 else 2)))
+        if tot:
+            side = "ТБ" if tot[1] >= 0.5 else "ТМ"
+            cands.append((f"тотал геймов {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side)))
+        dec = decide(cands)
         self.send(m, "ПРОГНОЗ", f"Идёт {stage}-й сет — прогноз наперёд:\n" + "\n".join(lines),
-                  (mid, "ahead", stage), hot=False)
+                  (mid, "ahead", stage), hot=False, top=dec_head(dec))
         if FORECASTS == "off":
             return
         tr = self.track.setdefault(mid, {"sets": {}, "n": 0, "ok": 0})
+        if dec:
+            tr.setdefault("dec", []).append(dec)
         for k, (pl, w) in fut.items():
             tr["sets"][k] = w
         tr["match"] = r["match"]
@@ -3200,10 +3327,24 @@ class SportScanner:
                 if FORECASTS != "off":
                     tr0 = self.track.setdefault(mid, {"per": {}, "n": 0, "ok": 0})
                     tr0["vd"], tr0["mk"] = vd, [i / sum(inv) for i in inv]
-        self.send(m, "ПРОГНОЗ", title + "\n" + "\n".join(lines), (mid, "ahead", per))
+        cands = []
+        for k, (o, o15) in per_fc.items():
+            i, nm = pick3(o, names)
+            cands.append((f"{k}-й период — {nm}", o[i], 3, ("per3", k, i)))
+            cands.append((f"{k}-й период — {'больше' if o15 >= 0.5 else 'меньше'} 1.5 шайбы", max(o15, 1 - o15), 2,
+                          ("p15", k, o15 >= 0.5)))
+        i, nm = pick3(om, names)
+        cands.append((f"матч (осн. время) — {nm}", om[i], 3, ("m3", i)))
+        if tot:
+            side = "ТБ" if tot[1] >= 0.5 else "ТМ"
+            cands.append((f"тотал матча {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side)))
+        dec = decide(cands)
+        self.send(m, "ПРОГНОЗ", title + "\n" + "\n".join(lines), (mid, "ahead", per), top=dec_head(dec))
         if FORECASTS == "off":
             return
         tr = self.track.setdefault(mid, {"per": {}, "n": 0, "ok": 0})
+        if dec:
+            tr.setdefault("dec", []).append(dec)
         tr["per"].update(per_fc)
         tr["match"] = om
         if tot:
@@ -3220,10 +3361,12 @@ class SportScanner:
         tr["ok"] += ok
         tr.setdefault("log", []).append(f"{'✅' if ok else '❌'} {k}-й период {d1}:{d2} — {names[act]} (прогноз {nm} {pct(o[i])}); "
                                         f"{'✅' if ok15 else '❌'} шайб {d1 + d2} ({side} 1.5)")
+        tr.setdefault("perres", {})[k] = (d1, d2)
+        dl = dec_report(self.db, tr, {"per": tr["perres"]})
         self.tg.send(f"{'✅' if ok else '❌'} 🏒 ИТОГ ПРОГНОЗА · {k}-й период\n{m['t1']} – {m['t2']}\n"
                      f"Период {d1}:{d2} — {names[act]}. Прогноз был: {nm} {pct(o[i])}\n"
-                     f"{'✅' if ok15 else '❌'} Шайб в периоде: {d1 + d2} (прогноз: {side} 1.5 — {pct(pp)})",
-                     route=self.sport)
+                     f"{'✅' if ok15 else '❌'} Шайб в периоде: {d1 + d2} (прогноз: {side} 1.5 — {pct(pp)})"
+                     + "".join("\n" + x for x in dl), route=self.sport)
 
     def ahead_final(self, m):
         """Конец матча: итог по прогнозам (последний период/сет, исход, тотал)."""
@@ -3257,6 +3400,10 @@ class SportScanner:
                     i, nm = pick3(tr[key], names)
                     lines.append(f"{'✅' if act == i else '❌'} {label} (осн. время): {nm} {pct(tr[key][i])} — {names[act]}")
                     src_stat(self.db, {"vd": "Вердикт", "mk": "Рынок"}[key], act == i)
+            dl = dec_report(self.db, tr, {"final": True, "per": tr.get("perres") or {}, "m3": act, "tot": r1 + r2})
+            if dl:
+                lines += ["Решения по этому матчу:"] + dl
+            lines += dec_summary(self.db)
         else:
             a, b = m["s1"], m["s2"]
             if max(a, b) < self.tn_need(m):
@@ -3269,12 +3416,19 @@ class SportScanner:
                 fav, pf = (m["t1"], w) if w >= 0.5 else (m["t2"], 1 - w)
                 winner = m["t1"] if a > b else m["t2"]
                 lines.append(f"{'✅' if winner == fav else '❌'} Матч: прогноз {fav} {pct(pf)} — выиграл {winner}")
-            if tr.get("total") and len(m["parts"]) == a + b:
+            G = sum(x + y for x, y in m["parts"]) if len(m["parts"]) == a + b else None
+            if tr.get("total") and G is not None:
                 L, over = tr["total"]
-                G = sum(x + y for x, y in m["parts"])
                 side, pp = ("ТБ", over) if over >= 0.5 else ("ТМ", 1 - over)
                 hit = (G > L) == (side == "ТБ")
                 lines.append(f"{'✅' if hit else '❌'} Тотал геймов: прогноз {side} {L:g} ({pct(pp)}) — сыграно {G}")
+            setw = dict(tr.get("setw") or {})
+            for j, (x, y) in enumerate(m["parts"][:a + b], start=1):
+                setw.setdefault(j, 1 if x > y else 2)
+            dl = dec_report(self.db, tr, {"final": True, "set": setw, "match": 1 if a > b else 2, "tot": G})
+            if dl:
+                lines += ["Решения по этому матчу:"] + dl
+            lines += dec_summary(self.db)
         self.tg.send("\n".join(lines), route=self.sport)
 
     def process(self, line):
@@ -3510,9 +3664,11 @@ class Scanner:
         head = f"{m['t1']} {m['s1']}:{m['s2']} {m['t2']}"
         emit(f"{C['y']}{C['B']}[БУДЕТ ГОЛ] {m['minute']}'{C['x']} {head} — {pct(p10)}")
         why = [ln[len("Почему: "):] for ln in text.splitlines() if ln.startswith("Почему: ")]
-        self.tg.send(f"⚽ БУДЕТ ГОЛ · {m['minute']}'\n{head}\n{m['league']}\n"
+        lvl = "БРАТЬ" if p10 >= 0.45 else "ОСТОРОЖНО" if p10 >= 0.35 else "ПРОПУСК"
+        dec = {"lvl": lvl, "label": "гол в ближайшие 10 мин", "p": p10, "key": ("goal10",)}
+        self.tg.send(dec_head(dec) + f"\n⚽ БУДЕТ ГОЛ · {m['minute']}'\n{head}\n{m['league']}\n"
                      f"Гол в ближайшие 10 мин: {pct(p10)}" + (f"\n{why[0]}" if why else ""), route="fb")
-        self.alerts[m["id"]] = (now, m["s1"] + m["s2"], head, m["minute"])
+        self.alerts[m["id"]] = (now, m["s1"] + m["s2"], head, m["minute"], dec)
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (now, m["id"], "ГОЛ НАЗРЕВАЕТ", side, m["minute"], m["s1"], m["s2"], text))
 
@@ -3520,14 +3676,16 @@ class Scanner:
         a = self.alerts.get(m["id"])
         if not a:
             return
-        ts, goals, head, minute = a
+        ts, goals, head, minute, dec = a
         if m["s1"] + m["s2"] > goals:
             self.alerts.pop(m["id"])
-            self.tg.send(f"✅ ГОЛ через {max(1, round((now - ts) / 60))} мин · {m['t1']} {m['s1']}:{m['s2']} {m['t2']}",
-                         route="fb")
+            dl = dec_report(self.db, {"dec": [dec]}, {"goal10": True}, "Решение было")
+            self.tg.send(f"✅ ГОЛ через {max(1, round((now - ts) / 60))} мин · {m['t1']} {m['s1']}:{m['s2']} {m['t2']}\n"
+                         + "\n".join(dl), route="fb")
         elif now - ts > 600:
             self.alerts.pop(m["id"])
-            self.tg.send(f"❌ За 10 мин гола нет · {head} (сигнал на {minute}')", route="fb")
+            dl = dec_report(self.db, {"dec": [dec]}, {"goal10": False}, "Решение было")
+            self.tg.send(f"❌ За 10 мин гола нет · {head} (сигнал на {minute}')\n" + "\n".join(dl), route="fb")
 
     def fc_send(self, m, stage, title, hot=False):
         if FB_GOALS_ONLY:
@@ -3875,8 +4033,23 @@ class Scanner:
                 inv = [1 / m["p1"], 1 / m["x"], 1 / m["p2"]]
                 vd, vl, strong = verdict(self.db, [i / sum(inv) for i in inv], dz, names, "football")
                 lines += vl
-        self.tg.send(f"🔮 ⚽ ПРОГНОЗ · {minute}'\n{head}\n{m['league']}\n{title}\n" + "\n".join(lines), route="fb")
+        cands = []
+        if half:
+            o, o15 = half
+            i, nm = pick3(o, names)
+            cands.append((f"2-й тайм — {nm}", o[i], 3, ("h2", i)))
+            cands.append((f"2-й тайм — {'больше' if o15 >= 0.5 else 'меньше'} 1.5 гола", max(o15, 1 - o15), 2, ("h215", o15 >= 0.5)))
+        i, nm = pick3(vd or om, names)
+        cands.append((f"исход матча — {nm}", (vd or om)[i], 3, ("m3", i)))
+        if tot:
+            side = "ТБ" if tot[1] >= 0.5 else "ТМ"
+            cands.append((f"тотал {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side)))
+        dec = decide(cands)
+        self.tg.send((dec_head(dec) + "\n" if dec else "") +
+                     f"🔮 ⚽ ПРОГНОЗ · {minute}'\n{head}\n{m['league']}\n{title}\n" + "\n".join(lines), route="fb")
         tr = self.track.setdefault(mid, {})
+        if dec:
+            tr.setdefault("dec", []).append(dec)
         if dz and dz.get("pick"):
             tr["af"] = dz["pick"]
         if vd:
@@ -3927,6 +4100,13 @@ class Scanner:
         acc = [f"{s} {a:.0%} ({n})" for s, a, n in acc if a is not None and n >= 10]
         if acc:
             lines.append("Точность за всё время: " + " · ".join(acc))
+        facts = {"final": True, "m3": act, "tot": f1 + f2}
+        if ht:
+            facts["h2"] = (f1 - ht[0], f2 - ht[1])
+        dl = dec_report(self.db, tr, facts)
+        if dl:
+            lines += ["Решения по этому матчу:"] + dl
+        lines += dec_summary(self.db)
         self.tg.send("\n".join(lines), route="fb")
 
     def settle(self, m):
