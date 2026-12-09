@@ -246,7 +246,15 @@ def discover_hosts():
     return list(dict.fromkeys(h.rstrip("/") for h in hosts + FALLBACK_HOSTS))
 
 
-LOG = deque(maxlen=8)     # последние события для табло
+class _Log(deque):
+    """Последние события для табло; на сервере (без табло) предупреждения ⚠️ ещё и печатаются в журнал."""
+    def append(self, x):
+        super().append(x)
+        if not globals().get("BOARD", True) and "⚠️" in str(x):
+            print(x, flush=True)
+
+
+LOG = _Log(maxlen=8)      # последние события для табло
 TG_REF = []               # Telegram для строки статуса на табло
 OTHERS = []               # хоккей / большой теннис — для табло и ответов бота
 
@@ -2630,7 +2638,7 @@ class TTScanner:
     def track_final(self, t):
         """В конце матча: тотал очков, матч и сколько сетов угадано."""
         tr = self.track.pop(t["id"], None)
-        if not tr or t["s1"] == t["s2"] or max(t["s1"], t["s2"]) < 3:
+        if not tr or t["s1"] == t["s2"] or max(t["s1"], t["s2"]) < 3:      # 3 — минимум и для матчей до 4 побед
             return
         pts = sum(a + b for a, b in t["done"])
         lines = [f"🏁 🏓 ИТОГ МАТЧА · {t['t1']} – {t['t2']}",
@@ -4654,6 +4662,13 @@ PERSIST = {   # что помнить между перезапусками: о�
 }
 
 
+def err_where(e):
+    """Где упало: функция и строка (для журнала)."""
+    import traceback
+    tb = traceback.extract_tb(e.__traceback__)
+    return " ← ".join(f"{f.name}:{f.lineno}" for f in tb[-3:][::-1]) if tb else "?"
+
+
 def state_path(name):
     return os.path.join(DIR, f"state_{name}.pkl")
 
@@ -4733,7 +4748,10 @@ def run():
             line.apply(d, full)
             matches = line.matches() if fb_on else []
             if fb_on:
-                sc.process(matches)
+                try:
+                    sc.process(matches)
+                except Exception as e:
+                    LOG.append(f"{datetime.now():%H:%M} ⚠️ футбол: {e!r} @ {err_where(e)}"[:160])
             try:
                 if fb_on:
                     sc.pre(line.matches(upcoming=True))
@@ -4743,12 +4761,12 @@ def run():
                 try:
                     tt.process(line)
                 except Exception as e:
-                    LOG.append(f"{datetime.now():%H:%M} ⚠️ теннис: {e!r}"[:90])
+                    LOG.append(f"{datetime.now():%H:%M} ⚠️ теннис: {e!r} @ {err_where(e)}"[:160])
             for o in others:
                 try:
                     o.process(line)
                 except Exception as e:
-                    LOG.append(f"{datetime.now():%H:%M} ⚠️ {o.icon}: {e!r}"[:90])
+                    LOG.append(f"{datetime.now():%H:%M} ⚠️ {o.icon}: {e!r} @ {err_where(e)}"[:160])
             fails = 0
             if time.time() - last_save > STATE_EVERY:
                 last_save = time.time()
