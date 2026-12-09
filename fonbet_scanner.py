@@ -3851,8 +3851,15 @@ def mkt_stats(db):
     return out
 
 
+MKT_PROVE = True      # рынок молчит, пока сам не докажет плюс: от 30 подходящих ставок и ROI выше нуля
+
+
 def mkt_muted(db, label):
     st = mkt_stats(db).get(mkt_type(label))
+    if MKT_PROVE:
+        if st and st[0] >= MKT_MIN and st[2] > 0:
+            return None
+        return st or (0, 0, 0)
     return st if st and st[0] >= MKT_MIN and st[2] <= MKT_ROI else None
 
 
@@ -3867,8 +3874,8 @@ def decide(cands, risky=False, db=None):
         if db is not None and d["lvl"] != "ПРОПУСК" and not DEC_CLASSIC:
             st = mkt_muted(db, d["label"])
             if st:
-                d["lvl"], d["why"] = "ПРОПУСК", (f"рынок «{mkt_type(d['label'])}» в минусе: {st[0]} ст., "
-                                                  f"заходит {st[1]:.0%}, ROI {st[2]:+.0%}")
+                d["lvl"], d["why"] = "ПРОПУСК", (f"рынок «{mkt_type(d['label'])}» ещё не доказал плюс: {st[0]} ст., "
+                                                  f"ROI {st[2]:+.0%}")
     return d
 
 
@@ -3992,8 +3999,10 @@ def mkt_lines(db):
     if not st:
         return ""
     return f"Рынки ({qual_name()}, ставка 1): " + " · ".join(
-        f"{k} {n} ст., ROI {r:+.0%}" + (" ⛔ отключён" if n >= MKT_MIN and r <= MKT_ROI else
-                                       " (мало)" if n < MKT_MIN else "") for k, (n, a, r) in st)
+        f"{k} {n} ст., ROI {r:+.0%}" + ((" ✅ в плюсе — присылаю" if n >= MKT_MIN and r > 0 else
+                                        " ⛔ молчит: минус" if n >= MKT_MIN else " ⏳ молчит: копит данные")
+                                       if MKT_PROVE else
+                                       (" ⛔ отключён" if n >= MKT_MIN and r <= MKT_ROI else " (мало)" if n < MKT_MIN else "")) for k, (n, a, r) in st)
 
 
 def sets_summary(tr, word, t1, t2, score):
@@ -4282,6 +4291,8 @@ class SportScanner:
             + (f" · ТБ{m['tline']} {m['tover']} / ТМ {m['tunder']}" if m["tline"] else "")
         if kind == "VALUE" and not top:
             top = "🟢 БРАТЬ"
+        if kind == "VALUE" and mkt_muted(self.db, "тотал" if text[:2] in ("ТБ", "ТМ") else "исход"):
+            quiet = True
         if (not AHEAD_ONLY or kind in ("ПРОГНОЗ", "VALUE")) and not quiet:
             self.tg.send((f"{top}\n" if top else "") + f"{'🔥 ВАЖНО · ' if hot else ''}{self.icon} {kind}{when}\n{head}\n{m['league']}\n{text}{odds}",
                          route=self.sport)
