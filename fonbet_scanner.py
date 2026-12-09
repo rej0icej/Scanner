@@ -188,6 +188,11 @@ def tg_base(cfg):
     return b.rstrip("/")
 
 
+def tg_poll_timeout(cfg):
+    """Через Google Apps Script каждый запрос расходует суточный лимит, поэтому ждём сообщений дольше."""
+    return 45 if "script.google" in tg_base(cfg) else 25
+
+
 def http_get(url, timeout=15):
     req = urllib.request.Request(url, headers={
         "User-Agent": UA, "Accept": "application/json, text/plain, */*", "Accept-Encoding": "gzip",
@@ -433,8 +438,14 @@ class Telegram:
     def api(self, method, **params):
         data = urllib.parse.urlencode(params).encode()
         url = f"{tg_base(self.cfg)}/bot{self.token}/{method}"
-        with urllib.request.urlopen(url, data=data, timeout=20) as r:
-            return json.loads(r.read().decode())
+        with urllib.request.urlopen(url, data=data, timeout=40) as r:
+            body = r.read()
+        res = json.loads(body.decode())
+        # через посредника (Google Apps Script) ошибки Telegram приходят с кодом 200 — превращаем их в обычную ошибку
+        if isinstance(res, dict) and res.get("ok") is False:
+            import io
+            raise urllib.error.HTTPError(url, int(res.get("error_code") or 400), str(res.get("description")), None, io.BytesIO(body))
+        return res
 
     def status(self):
         if not self.ok:
@@ -512,12 +523,12 @@ class Telegram:
             pass
         while True:
             try:
-                params = {"timeout": 25}
+                params = {"timeout": tg_poll_timeout(self.cfg)}
                 if offset:
                     params["offset"] = offset
                 data = urllib.parse.urlencode(params).encode()
                 url = f"{tg_base(self.cfg)}/bot{self.token}/getUpdates"
-                with urllib.request.urlopen(url, data=data, timeout=40) as r:
+                with urllib.request.urlopen(url, data=data, timeout=tg_poll_timeout(self.cfg) + 30) as r:
                     res = json.loads(r.read().decode()).get("result") or []
                 for u in res:
                     offset = u["update_id"] + 1
@@ -3426,7 +3437,7 @@ def net_check():
     import socket, ssl
     cfg = load_cfg()
     hosts = []
-    for h in (urllib.parse.urlparse(tg_base(cfg)).hostname, "api.telegram.org", "line-lb51.bk6bba-resources.com"):
+    for h in (urllib.parse.urlparse(tg_base(cfg)).hostname, "api.telegram.org", "script.google.com", "script.googleusercontent.com", "line-lb51.bk6bba-resources.com"):
         if h not in hosts: hosts.append(h)
     for host in hosts:
         try:
