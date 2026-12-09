@@ -3244,18 +3244,22 @@ def streak_lines(db):
 
 def odds_lines(db):
     """Решения 🟢+🟡 по диапазонам кэфа: как часто заходили и сколько принесли (ставка 1 на каждое)."""
-    rows = [(odd, ok) for _, lvl, _, odd, ok in dec_log_rows(db) if lvl != "ПРОПУСК" and odd]
-    out = []
+    allr = [(odd, ok) for _, lvl, _, odd, ok in dec_log_rows(db) if lvl != "ПРОПУСК"]
+    rows = [(o, k) for o, k in allr if o]
+    if not allr:
+        return []
+    out = [f"  решений 🟢+🟡: {len(allr)}, из них с кэфом Фонбета: {len(rows)}"
+           + (" (без кэфа — Фонбет ещё не дал линию на этот сет, в ROI не считаются)" if len(rows) < len(allr) else "")]
     for lo, hi in ((1.0, 1.4), (1.4, 1.6), (1.6, 1.8), (1.8, 2.1), (2.1, 99)):
         b = [(o, k) for o, k in rows if lo <= o < hi]
-        if len(b) < 5:
+        if not b:
             continue
         n, w = len(b), sum(k for _, k in b)
         roi = sum((o - 1) if k else -1 for o, k in b) / n * 100
         need = sum(1 / o for o, _ in b) / n
         name = f"{lo:.2f}–{hi:.2f}" if hi < 99 else f"от {lo:.2f}"
         out.append(f"  кэф {name}: {n} ст., заходит {w / n:.0%} (нужно {need:.0%} для нуля), ROI {roi:+.0f}%"
-                   + (" ✅" if roi > 0 and n >= 30 else ""))
+                   + (" ✅" if roi > 0 and n >= 30 else " (мало ставок — пока не вывод)" if n < 30 else ""))
     return out
 
 
