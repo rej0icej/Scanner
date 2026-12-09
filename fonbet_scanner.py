@@ -1799,22 +1799,31 @@ def tt_prob_line(t):
             + "".join("\n• " + w for w in (pr.get("cbwhy") or [])))
 
 
+TT_NEXT_ONLY = True      # настольный теннис: только СЛЕДУЮЩИЙ сет (подробно) и тотал — без дальних сетов и матча
+
+
 def tt_ahead_line(t):
-    """Только наперёд: следующие сеты, матч, вероятный счёт, тотал очков — без идущего сета."""
+    """Только наперёд: следующий сет (подробно) и тотал очков — без идущего сета, дальних сетов и исхода матча."""
     pr = t.get("pr")
     if not pr:
         return ""
     lines = []
-    for k, (pl, w, _) in sorted((pr.get("future") or {}).items()):
+    fut = sorted((pr.get("future") or {}).items())
+    if TT_NEXT_ONLY:
+        fut = [(k, v) for k, v in fut if k == t["cur_no"] + 1]
+    for k, (pl, w, _) in fut:
         will = "" if pl > 0.995 else f" (будет с вер. {pct(pl)})"
         fav = t["t1"] if w >= 0.5 else t["t2"]
         lines.append(f"{k}-й сет{will}: {t['t1']} {pct(w)} · {t['t2']} {pct(1 - w)} → {fav}")
-    lines.append(f"Матч: {t['t1']} {pct(pr['match'])} · {t['t2']} {pct(1 - pr['match'])}"
-                 + ("" if pr["known"] else " (без кэфов до матча — грубее)"))
-    sc = pr.get("scores") or {}
-    top = " · ".join(f"{k} {pct(v)}" for k, v in sorted(sc.items(), key=lambda kv: -kv[1])[:3])
-    if top:
-        lines.append(f"Вероятный счёт: {top}")
+        for x in pr.get("next_detail") or []:
+            lines.append("  " + x)
+    if not TT_NEXT_ONLY:
+        lines.append(f"Матч: {t['t1']} {pct(pr['match'])} · {t['t2']} {pct(1 - pr['match'])}"
+                     + ("" if pr["known"] else " (без кэфов до матча — грубее)"))
+        sc = pr.get("scores") or {}
+        top = " · ".join(f"{k} {pct(v)}" for k, v in sorted(sc.items(), key=lambda kv: -kv[1])[:3])
+        if top:
+            lines.append(f"Вероятный счёт: {top}")
     if pr.get("total"):
         T = pr["total"]
         tot = f"Тотал очков матча: ждём ~{T['mean']:.0f}; ТБ {T['line']} — {pct(T['over'])}, ТМ — {pct(1 - T['over'])}"
@@ -2200,9 +2209,36 @@ class TTScanner:
         mk = (1 / t["p1"]) / (1 / t["p1"] + 1 / t["p2"]) if t["p1"] and t["p2"] else None
         match = self.learn.combine("match", match_raw, mk)
         tot = self.totals(t, p)
-        return {"set": cur, "set_raw": raw, "cbwhy": cbwhy, "match": match, "match_raw": match_raw, "point": p,
+        detail = self.next_detail(t, p, cur, pa, pb)
+        return {"next_detail": detail, "set": cur, "set_raw": raw, "cbwhy": cbwhy, "match": match, "match_raw": match_raw, "point": p,
                 "known": t["id"] in self.p0, "adj": adj, "why": why,
                 "future": fut, "scores": scores, "total": tot}
+
+    def next_detail(self, t, p, cur, pa, pb):
+        """Разбор следующего сета: от чего зависит шанс — сила по очкам, кэфы, и как он меняется
+        в зависимости от того, кто возьмёт идущий сет (лесенка/чередование из своей базы)."""
+        k = t["cur_no"] + 1
+        base = tt_set_prob(0, 0, p)
+        out = []
+        n = pa + pb
+        if n:
+            out.append(f"сила по очкам в матче: {t['t1']} {pa} – {pb} {t['t2']} → {pct(base)} на свежий сет")
+        if t.get("p1_open") and t.get("p2_open"):
+            m0 = (1 / t["p1_open"]) / (1 / t["p1_open"] + 1 / t["p2_open"])
+            out.append(f"кэфы до матча: {t['t1']} {pct(m0)} на матч")
+        cond = []
+        for c, name in (("1", t["t1"]), ("2", t["t2"])):
+            done = list(t["done"]) + [(11, 5) if c == "1" else (5, 11)]
+            a, why = self.hist.adjust(dict(t, done=done), t["risky"])
+            q = max(0.03, min(0.97, base + a))
+            cond.append(f"если {t['cur_no']}-й возьмёт {name} → {t['t1']} {pct(q)}")
+        out.append("; ".join(cond) + f" (идущий сет сейчас: {t['t1']} {pct(cur)})")
+        so = t["sets_odds"].get(k)
+        if so:
+            mk = (1 / so[0]) / (1 / so[0] + 1 / so[1])
+            out.append(f"кэф Фонбета на {k}-й сет: {t['t1']} {so[0]} · {t['t2']} {so[1]} → рынок {t['t1']} {pct(mk)}; "
+                       f"итоговый шанс — смесь модели и рынка")
+        return out
 
     def future(self, t, p, cur):
         """Следующие сеты (3-й, пока идёт 2-й, и т.д.): шанс, что сет будет, и кто его возьмёт.
@@ -2425,8 +2461,10 @@ class TTScanner:
                 except (TypeError, ValueError):
                     pass
             pmc = self.learn.calib("match", pr["match"])
-            cands.append((f"матч — {t['t1'] if pr['match'] >= 0.5 else t['t2']}", max(pmc, 1 - pmc), 2,
-                          ("match", 1 if pr["match"] >= 0.5 else 2), t["p1"] if pr["match"] >= 0.5 else t["p2"], pr["match"]))
+            if not TT_NEXT_ONLY:
+                cands.append((f"матч — {t['t1'] if pr['match'] >= 0.5 else t['t2']}", max(pmc, 1 - pmc), 2,
+                              ("match", 1 if pr["match"] >= 0.5 else 2), t["p1"] if pr["match"] >= 0.5 else t["p2"],
+                              pr["match"]))
             dec = decide(dec_once(self.track.get(t["id"]), cands), t["risky"])
             if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""), top=dec_head(dec)) \
                     and TT_TG_KINDS is not None and "ПРОГНОЗ" in TT_TG_KINDS and FORECASTS != "off":
@@ -2434,10 +2472,13 @@ class TTScanner:
                 if dec:
                     tr.setdefault("dec", []).append(dec)
                 for k, (pl, w, _) in fut:
+                    if TT_NEXT_ONLY and k != t["cur_no"] + 1:
+                        continue
                     tr["sets"][k] = w                      # последний прогноз на этот сет
                 if pr.get("total"):
                     tr["total"] = (pr["total"]["line"], pr["total"]["over"])
-                tr["match"] = pr["match"]
+                if not TT_NEXT_ONLY:
+                    tr["match"] = pr["match"]
             return
         hot = max(pr["set"], 1 - pr["set"]) >= 0.65 or (mk is not None and abs(pr["set"] - mk) >= 0.08) \
             or abs(pr.get("adj") or 0) >= TT_HIST_SIGNAL
