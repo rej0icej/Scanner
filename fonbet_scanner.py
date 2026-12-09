@@ -2898,6 +2898,99 @@ def streak_lines(db):
     return out
 
 
+PICK_BUF = []            # прогнозы, присланные боту для сравнения: (время, разбор)
+PICK_TTL = 300           # сравниваются все, что пришли за последние 5 минут
+_DEC_RE = re.compile(r"^(🟢 БРАТЬ|🟡 ОСТОРОЖНО): (.+?)(?: @ ([\d.]+))? \((\d+)%(?:, EV [^)]*)?\)")
+_SKIP_RE = re.compile(r"^⚪ ПРОПУСК — .*?\(лучшее: (.+?) (\d+)%(?: @ ([\d.]+))?\)")
+_SPORT_ICON = {"🏓": "tt", "⚽": "fb", "🏒": "hockey", "🎾": "tennis"}
+
+
+def pick_parse(text):
+    """Из пересланных/вставленных сообщений бота достаём решения: подпись, шанс, кэф, матч, вид спорта."""
+    lines = [x.strip() for x in text.splitlines()]
+    out = []
+    for i, ln in enumerate(lines):
+        m, lvl = _DEC_RE.match(ln), None
+        if m:
+            lvl = "БРАТЬ" if m.group(1).startswith("🟢") else "ОСТОРОЖНО"
+            label, odd, p = m.group(2), m.group(3), int(m.group(4)) / 100
+        else:
+            m = _SKIP_RE.match(ln)
+            if not m:
+                continue
+            lvl, label, p, odd = "ПРОПУСК", m.group(1), int(m.group(2)) / 100, m.group(3)
+        block = []
+        for x in lines[i + 1:]:
+            if _DEC_RE.match(x) or _SKIP_RE.match(x):
+                break
+            block.append(x)
+        title = next((x for x in block if " – " in x), "")
+        sport = next((v for k, v in _SPORT_ICON.items() if any(k in x for x in block[:3])), None)
+        out.append({"lvl": lvl, "label": label, "p": p, "odd": float(odd) if odd else None,
+                    "title": title.split("  ")[0][:60], "sport": sport,
+                    "risky": any("договорных" in x for x in block)})
+    return out
+
+
+def pick_calib(db, p):
+    """Как на деле сбываются решения сканера с таким же шансом (±5 п.п.) — по журналу решений."""
+    if db is None:
+        return p, ""
+    try:
+        r = db.execute("SELECT COUNT(*), SUM(ok) FROM dec_log WHERE p BETWEEN ? AND ?", (p - 0.05, p + 0.05)).fetchone()
+    except sqlite3.Error:
+        return p, ""
+    n, w = r[0] or 0, r[1] or 0
+    if n < 30:
+        return p, f"калибровки ещё нет ({n} похожих решений)"
+    real = (w + 30 * p) / (n + 30)
+    mark = "✅" if w / n >= p - 0.03 else "⚠️ сканер тут переоценивает"
+    return real, f"такие {pct(p)} у сканера сбываются {w / n:.0%} из {n} {mark}"
+
+
+def pick_best(text, dbs):
+    """Ответ на присланные прогнозы: все за 5 минут — по местам, и одно итоговое решение."""
+    items = pick_parse(text)
+    if not items:
+        return None
+    now = time.time()
+    PICK_BUF[:] = [x for x in PICK_BUF if now - x[0] < PICK_TTL]
+    seen = {(x[1]["title"], x[1]["label"]) for x in PICK_BUF}
+    PICK_BUF.extend((now, it) for it in items if (it["title"], it["label"]) not in seen)
+    rank = []
+    for _, it in PICK_BUF:
+        pr, cal = pick_calib(dbs.get(it["sport"]), it["p"])
+        ev = (pr * it["odd"] - 1) * 100 if it["odd"] else None
+        lvl, why = "БРАТЬ" if pr >= 0.65 else "ОСТОРОЖНО" if pr >= 0.57 else "ПРОПУСК", ""
+        if ev is None and lvl == "БРАТЬ":
+            lvl, why = "ОСТОРОЖНО", "нет кэфа — выгоду не проверить"
+        if ev is not None and ev < 0:
+            lvl, why = "ПРОПУСК", f"кэф {it['odd']} ниже справедливого {1 / pr:.2f}"
+        elif ev is not None and ev < DEC_EV_TAKE and lvl == "БРАТЬ":
+            lvl, why = "ОСТОРОЖНО", "кэф почти справедливый"
+        if it["risky"] and lvl == "БРАТЬ":
+            lvl, why = "ОСТОРОЖНО", "лига с риском договорных"
+        rank.append(((LVL_RANK[lvl], ev if ev is not None else -99, pr), it, pr, ev, lvl, why, cal))
+    rank.sort(key=lambda x: x[0], reverse=True)
+    out = [f"🏆 ЛУЧШЕЕ ИЗ {len(rank)} (присланные за 5 мин)"]
+    for i, (_, it, pr, ev, lvl, why, cal) in enumerate(rank, 1):
+        odd = f" @ {it['odd']}" if it["odd"] else ""
+        evs = f", EV {ev:+.0f}%" if ev is not None else ""
+        out.append(f"{i}. {DEC_ICON[lvl]}: {it['title'] or 'матч'} — {it['label']}{odd} ({pct(pr)}{evs})"
+                   + (f"\n   {why}" if why else "") + (f"\n   {cal}" if cal else ""))
+    take = [x for x in rank if x[4] == "БРАТЬ"]
+    care = [x for x in rank if x[4] == "ОСТОРОЖНО"]
+    if take:
+        out.append(f"Итог: брать №{rank.index(take[0]) + 1}" + (f" (ещё {len(take) - 1} 🟢 ниже)" if len(take) > 1 else "")
+                   + ". Остальное — пропуск.")
+    elif care:
+        out.append(f"Итог: 🟢 нет. Если брать — только №{rank.index(care[0]) + 1}, малой суммой.")
+    else:
+        out.append("Итог: всё ⚪ ПРОПУСК — ставить нечего.")
+    out.append("Кэфы в live меняются за секунды — сверьте с Фонбетом перед ставкой. «сброс» — начать сравнение заново.")
+    return "\n".join(out)
+
+
 def daily_send(cfg, tg, scanners):
     """Раз в сутки, в DAILY_HOUR, — сводка по каждому виду спорта в его бота/группу."""
     today = datetime.now().strftime("%Y-%m-%d")
@@ -4413,7 +4506,16 @@ def bot_answer(text, sc, tt):
                 "/where — куда что приходит, /reset — отвязать чат\n"
                 "• обучение — насколько точны прогнозы по теннису и чему сканер научился\n"
                 "• сводка — все решения за сутки и проверка «серий»\n"
+                "• перешлите мне один или несколько прогнозов — выберу лучший («сброс» — заново)\n"
                 "• имя игрока или команды — подробно по матчу")
+    if q in ("сброс", "reset pick", "заново"):
+        PICK_BUF.clear()
+        return "Сравнение очищено. Пересылайте прогнозы — выберу лучший."
+    dbs = {"fb": sc.db if sc else None, "tt": tt.db if tt else None}
+    dbs.update({o.sport: o.db for o in OTHERS})
+    ans = pick_best(text, dbs)
+    if ans:
+        return ans
     if q in ("сводка", "итоги", "серии", "daily"):
         parts = []
         for route, db in ([("fb", sc.db)] if sc else []) + ([("tt", tt.db)] if tt else []) + [(o.sport, o.db) for o in OTHERS]:
