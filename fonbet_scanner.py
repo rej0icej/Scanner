@@ -2684,7 +2684,7 @@ class TTScanner:
                         k, sd = d["key"][1], d["key"][2]
                         nm = t["t1"] if sd == 1 else t["t2"]
                         rows.append(f"{'🐶 андердог · ' if isdog else ''}{k}-й сет: {nm} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
-                        if isdog and d["lvl"] != "ПРОПУСК":
+                        if False:
                             so = t["sets_odds"].get(k)
                             fo = f" @ {so[1] if sd == 1 else so[0]}" if so else ""
                             rows.append(f"   👉 ставить на {nm}{odd} (андердог) · фаворит {t['t2'] if sd == 1 else t['t1']}{fo}"
@@ -2692,7 +2692,7 @@ class TTScanner:
                     else:
                         lab = d["label"].replace("🐶 ", "").replace("тотал очков ", "")
                         rows.append(f"{'↔️ против рынка · ' if isdog else ''}Тотал {lab}: {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
-                        if isdog and d["lvl"] != "ПРОПУСК":
+                        if False:
                             sd = d["key"][2]
                             oo = t.get("tunder") if sd == "ТБ" else t.get("tover")
                             rows.append(f"   👉 ставить {lab}{odd} · Фонбет ждёт {'ТМ' if sd == 'ТБ' else 'ТБ'}"
@@ -2700,6 +2700,38 @@ class TTScanner:
                                         + (f" · у нас {pct(d['p'])}, у Фонбета {pct(1 / d['odd'])}" if d.get("odd") else ""))
                 if not rows:
                     return
+                # варианты ставок: обе стороны каждого рынка — наш шанс против шанса Фонбета
+                opts = []
+                for k, (pl, w, _) in fut:
+                    if k != t["cur_no"] + 1:
+                        continue
+                    so = t["sets_odds"].get(k)
+                    for sd, nm, pp in ((1, t["t1"], w), (2, t["t2"], 1 - w)):
+                        o = so[sd - 1] if so else None
+                        opts.append((f"{k}-й сет — {nm}", pp, o, ("set", k, sd)))
+                if pr.get("total"):
+                    T = pr["total"]
+                    try:
+                        L = float(T["line"])
+                        opts.append((f"ТБ {L:g}", T["over"], t.get("tover"), ("tot", L, "ТБ")))
+                        opts.append((f"ТМ {L:g}", 1 - T["over"], t.get("tunder"), ("tot", L, "ТМ")))
+                    except (TypeError, ValueError):
+                        pass
+                act0 = [d for d in decs if d["lvl"] != "ПРОПУСК"]
+                pick_keys = {tuple(d["key"]) for d in act0}
+                vl = []
+                for lab, pp, o, key in opts:
+                    mark = "👉" if tuple(key) in pick_keys else "▫️"
+                    vl.append(f"{mark} {lab}" + (f" @ {o}" if o else "") + f" — у нас {pct(pp)}"
+                              + (f", Фонбет {pct(1 / o)}" if o else ""))
+                if act0:
+                    b = act0[0]
+                    rows.insert(0, "👉 СТАВКА: " + b["label"].replace("🐶 ", "").replace("тотал очков ", "Тотал ")
+                                + (f" @ {b['odd']}" if b.get("odd") else odd_hint(b["p"]))
+                                + (" — андердог, против рынка" if b["label"].startswith("🐶") else "")
+                                + f" ({DEC_ICON[b['lvl']]})")
+                if vl:
+                    rows += ["Варианты:"] + vl
                 text = (f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, идёт {t['cur_no']}-й"
                         + (" · ⚠️ договорные" if t["risky"] else "") + "\n" + "\n".join(rows))
                 sline, sgo = streak_state(self.db)
@@ -3007,11 +3039,10 @@ class TTScanner:
         facts = {"final": True, "set": {j: (1 if x > y else 2) for j, (x, y) in enumerate(t["done"], start=1)},
                  "match": 1 if t["s1"] > t["s2"] else 2, "tot": pts if len(t["done"]) == t["s1"] + t["s2"] else None}
         dl = act_dl(dec_report(self.db, tr, facts))
-        if QUIET_SKIP and not tr.get("act"):
-            return              # по матчу были только ⚪ ПРОПУСК — итог посчитан молча
-        if dl:
-            lines += ["Решения по этому матчу:"] + dl
-        lines += dec_summary(self.db)
+        if QUIET_SKIP and not dl:
+            return              # на тотал/матч ставки не было (итоги сетов уже пришли) — молча
+        lines = lines[:2] + [x for x in lines[2:] if x.startswith(("Сеты: угадано", "✅ Тотал", "❌ Тотал"))]
+        lines += ["Ставки по этому матчу:"] + dl
         self.tg.send("\n".join(lines), route="tt")
 
     def settle_match(self, t):
