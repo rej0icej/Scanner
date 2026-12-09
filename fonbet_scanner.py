@@ -3398,7 +3398,7 @@ DEC_ODD_MIN_LIVE = 1.50   # сет, который идёт сейчас, — к
 def odd_min(key=None, label=""):
     if key and key[0] == "set" and len(key) > 3 and key[3] == "live":
         return DEC_ODD_MIN_LIVE
-    return DEC_ODD_MIN_SET if (key and key[0] == "set") or (label and mkt_type(label) == "сет") else DEC_ODD_MIN
+    return DEC_ODD_MIN_SET if (key and key[0] == "set") or (label and mkt_type(label).startswith("сет")) else DEC_ODD_MIN
 
 
 def odd_from(p, key=None):
@@ -3950,6 +3950,14 @@ _MKT_CACHE = {}
 
 def mkt_type(label):
     l = label.lower()
+    if re.fullmatch(r"сет (\d|идёт)", l):         # уже готовое имя рынка
+        return l
+    if SET_BY_NO:                                # настольный теннис: каждый номер сета — свой рынок
+        if "(идёт)" in l and "сет" in l:
+            return "сет идёт"
+        m = re.search(r"(\d)-й сет", l)
+        if m and "тотал" not in l:
+            return f"сет {m.group(1)}"
     if l.startswith("🐶") and "тотал" not in l:
         return "андердог"
     if "тотал" in l or "больше" in l or "меньше" in l:
@@ -3958,6 +3966,9 @@ def mkt_type(label):
         if w in l:
             return w
     return "исход"
+
+
+SET_BY_NO = True    # 2-й, 3-й, 4-й… сет считаются отдельно: по вашей базе они ведут себя по-разному
 
 
 def mkt_stats(db):
@@ -3974,14 +3985,16 @@ def mkt_stats(db):
     for label, p, odd, ok in rows:
         if not qual(p, odd, label):
             continue
-        r = res.setdefault(mkt_type(label), [0, 0, 0.0, 0.0])
-        if r[0] >= MKT_WIN:
-            continue
         x = (odd - 1) if ok else -1.0
-        r[0] += 1
-        r[1] += ok
-        r[2] += x
-        r[3] += x * x
+        mt = mkt_type(label)
+        for key in ((mt, "сет") if mt.startswith("сет ") else (mt,)):   # и общий «сет» — для VALUE
+            r = res.setdefault(key, [0, 0, 0.0, 0.0])
+            if r[0] >= MKT_WIN:
+                continue
+            r[0] += 1
+            r[1] += ok
+            r[2] += x
+            r[3] += x * x
     out = {}
     for k, (n, w, pf, sq) in res.items():
         if n:
@@ -4142,7 +4155,9 @@ def dec_summary(db):
 
 
 def mkt_lines(db):
-    st = [(k, v[:3]) for k, v in sorted(mkt_stats(db).items()) if v[0] >= 5]
+    ms = mkt_stats(db)
+    st = [(k, v[:3]) for k, v in sorted(ms.items()) if v[0] >= 5
+          and not (k == "сет" and any(x.startswith("сет ") for x in ms))]
     if not st:
         return ""
     return f"Рынки ({qual_name()}, ставка 1): " + " · ".join(
@@ -6499,10 +6514,19 @@ def setno_report(db=None):
                 roi = sum((odd - 1) if o else -1 for odd, o in wo) / len(wo)
                 line += f" · с кэфом {len(wo)}, ROI {roi:+.0%}"
             out.append(line + ("  (мало — пока не вывод)" if len(lst) < 30 else ""))
-    if len(by) > 1:
-        best = max((k for k in by if len(by[k]) >= 50), key=lambda k: acc(by[k])[0] / len(by[k]), default=None)
-        if best:
-            out.append(f"Чаще всего угадывает: {best}-й сет. Помните: «угадано» без кэфа — ещё не плюс, смотрите ROI.")
+    ms = mkt_stats(db)
+    verd = []
+    for k in sorted(set(by) | set(dec)):
+        st = ms.get(f"сет {k}")
+        if not st:
+            continue
+        n, _, r, se = st
+        verd.append(f"{k}-й: " + ("✅ плюс подтверждён — 🟢" if n >= MKT_MIN and r - se > 0 else
+                                  "⛔ минус — ⚫" if n >= MKT_MIN and r <= MKT_ROI else
+                                  f"⏳ {n} ст., ROI {r:+.0%} — 🟡"))
+    if verd:
+        out.append("Как сканер теперь метит сеты: " + " · ".join(verd))
+    out.append("«Угадано» без кэфа — ещё не плюс: решает ROI по кэфу Фонбета.")
     return "\n".join(out)
 
 
