@@ -2427,7 +2427,7 @@ class TTScanner:
             pmc = self.learn.calib("match", pr["match"])
             cands.append((f"матч — {t['t1'] if pr['match'] >= 0.5 else t['t2']}", max(pmc, 1 - pmc), 2,
                           ("match", 1 if pr["match"] >= 0.5 else 2), t["p1"] if pr["match"] >= 0.5 else t["p2"], pr["match"]))
-            dec = decide(cands, t["risky"])
+            dec = decide(dec_once(self.track.get(t["id"]), cands), t["risky"])
             if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""), top=dec_head(dec)) \
                     and TT_TG_KINDS is not None and "ПРОГНОЗ" in TT_TG_KINDS and FORECASTS != "off":
                 tr = self.track.setdefault(t["id"], {"sets": {}, "n": 0, "ok": 0})
@@ -3085,6 +3085,16 @@ def dec_calib(db, p):
     return min(p, (w + 30 * p) / (n + 30))
 
 
+DEC_ONCE = ("match", "m3", "tot", "h2", "h215")   # рынки на весь матч: решение по ним — один раз за матч
+
+
+def dec_once(tr, cands):
+    """По исходу матча и тоталу — одно решение на матч. Иначе сначала «матч — А», потом «матч — Б»,
+    и одно из двух гарантированно не зайдёт."""
+    done = {d["key"][0] for d in (tr or {}).get("dec", []) if d and d.get("lvl") != "ПРОПУСК"}
+    return [c for c in cands if not (c and c[3][0] in DEC_ONCE and c[3][0] in done)]
+
+
 def calib_cands(db, cands):
     """Кандидаты в решение — с поправкой на реальную точность; исходный шанс идёт 6-м полем (для подписи)."""
     out = []
@@ -3654,7 +3664,7 @@ class SportScanner:
             side = "ТБ" if tot[1] >= 0.5 else "ТМ"
             cands.append((f"тотал геймов {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
                           m["tover"] if side == "ТБ" else m["tunder"]))
-        dec = decide(calib_cands(self.db, cands))
+        dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)))
         self.send(m, "ПРОГНОЗ", f"Идёт {stage}-й сет — прогноз наперёд:\n" + "\n".join(lines),
                   (mid, "ahead", stage), hot=False, top=dec_head(dec))
         if FORECASTS == "off":
@@ -3761,7 +3771,7 @@ class SportScanner:
             side = "ТБ" if tot[1] >= 0.5 else "ТМ"
             cands.append((f"тотал матча {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
                           m["tover"] if side == "ТБ" else m["tunder"]))
-        dec = decide(calib_cands(self.db, cands))
+        dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)))
         self.send(m, "ПРОГНОЗ", title + "\n" + "\n".join(lines), (mid, "ahead", per), top=dec_head(dec))
         if FORECASTS == "off":
             return
@@ -4468,7 +4478,7 @@ class Scanner:
             side = "ТБ" if tot[1] >= 0.5 else "ТМ"
             cands.append((f"тотал {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
                           m["tover"] if side == "ТБ" else m["tunder"]))
-        dec = decide(calib_cands(self.db, cands))
+        dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)))
         self.tg.send((dec_head(dec) + "\n" if dec else "") +
                      f"🔮 ⚽ ПРОГНОЗ · {minute}'\n{head}\n{m['league']}\n{title}\n" + "\n".join(lines), route="fb")
         tr = self.track.setdefault(mid, {})
