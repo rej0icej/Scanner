@@ -2701,7 +2701,7 @@ class TTScanner:
             tr["act"] = True
         if self.send(t, "ПРОГНОЗ", text, (t["id"], "late", nxt, "hot"), short=True, quiet=is_quiet(d)):
             tr["sets"][nxt] = q
-            tr["dec"] = [x for x in tr.get("dec", []) if tuple(x.get("key", ()))[:2] != ("set", nxt)] + [d]
+            tr["dec"] = dec_merge(tr.get("dec", []), [d])
 
     def set_forecast(self, t):
         """В перерыве между сетами: кто возьмёт этот и следующие сеты, матч, тотал очков."""
@@ -2866,8 +2866,7 @@ class TTScanner:
                 if not is_quiet(dec):
                     tr["act"] = True
                 if short:
-                    nk = {tuple(x["key"]) for x in decs}           # итоги — по всем ставкам этого прогноза
-                    tr["dec"] = [x for x in tr.get("dec", []) if tuple(x.get("key", ())) not in nk] + list(decs)
+                    tr["dec"] = dec_merge(tr.get("dec", []), decs)    # одна ставка на рынок, последняя
                 elif dec:
                     tr.setdefault("dec", []).append(dec)
                 for k, (pl, w, _) in fut:
@@ -4037,6 +4036,20 @@ def decide(cands, risky=False, db=None):
             elif not d.get("risky"):
                 d["lvl"], d["why"] = "БРАТЬ", (f"кэф выгодный и рынок «{mkt_type(d['label'])}» в плюсе на дистанции")
     return d
+
+
+def dec_ident(key):
+    """Одна ставка на рынок в матче: тотал — один (линия меняется — берём последнюю), сет N — один."""
+    key = tuple(key or ())
+    if not key:
+        return key
+    base = key[:2] if len(key) > 1 and isinstance(key[1], int) else key[:1]
+    return base + (("live",) if "live" in key else ())
+
+
+def dec_merge(old, new):
+    nk = {dec_ident(x["key"]) for x in new}
+    return [x for x in old if dec_ident(x.get("key")) not in nk] + list(new)
 
 
 QUIET_SKIP = False     # ⚪ ПРОПУСК не шлём в Telegram: считаем и учимся молча
@@ -5843,8 +5856,7 @@ class CyberScanner:
         if not all(is_quiet(d) for d in decs):
             self.tg.send(text, route="cyber")
         tr = self.track.setdefault(m["id"], {"dec": [], "t": f"{m['t1']} – {m['t2']}"})
-        keys = {tuple(x["key"]) for x in tr["dec"]}
-        tr["dec"] += [d for d in decs if tuple(d["key"]) not in keys]
+        tr["dec"] = dec_merge(tr["dec"], decs)
 
     def finish(self, m):
         dur = self.dur_of(m)
