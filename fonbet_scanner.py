@@ -2614,7 +2614,7 @@ class TTScanner:
         d = decide([cand], t["risky"])
         if not d:
             return
-        odd = f" @ {d['odd']}" if d.get("odd") else ""
+        odd = f" @ {d['odd']}" if d.get("odd") else (f" · брать от {1.05 / d['p']:.2f}" if d["lvl"] != "ПРОПУСК" else "")
         text = (f"{self.short_head(t)}\n🔄 {nxt}-й сет (уточнено по ходу {t['cur_no']}-го, {a}:{b}): "
                 f"{d['label'].split(' — ', 1)[-1]} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
         if self.send(t, "ПРОГНОЗ", text, (t["id"], "late", nxt, "hot"), short=True):
@@ -2673,6 +2673,8 @@ class TTScanner:
                 rows = []
                 for d in decs:
                     odd = f" @ {d['odd']}" if d.get("odd") else ""
+                    if not d.get("odd") and d["lvl"] != "ПРОПУСК":
+                        odd = f" · брать от {1.05 / d['p']:.2f}"      # кэфа ещё нет — порог, ниже которого не брать
                     if d["key"][0] == "set":
                         rows.append(f"{d['key'][1]}-й сет: {d['label'].split(' — ', 1)[-1]} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
                     else:
@@ -3318,7 +3320,7 @@ PICK_TTL = 300           # сравниваются все, что пришли 
 _DEC_RE = re.compile(r"^(🟢 БРАТЬ|🟡 ОСТОРОЖНО): (.+?)(?: @ ([\d.]+))? \((\d+)%[^)]*\)")
 _SKIP_RE = re.compile(r"^⚪ ПРОПУСК — .*?\(лучшее: (.+?) (\d+)%(?: @ ([\d.]+))?\)")
 _SPORT_ICON = {"🏓": "tt", "⚽": "fb", "🏒": "hockey", "🎾": "tennis"}
-_SHORT_RE = re.compile(r"^(?:💰 )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|⚪ ПРОПУСК)")
+_SHORT_RE = re.compile(r"^(?:💰 )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))?(?: · брать от [\d.]+)? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|⚪ ПРОПУСК)")
 
 
 def pick_parse(text):
