@@ -6939,6 +6939,25 @@ def learn_report():
     print("📚 Самообучение — настольный теннис\n" + L.stats())
 
 
+def export_report():
+    """Полный отчёт о себе для разбора и улучшений (выкладывается в ветку reports): без ключей и токенов."""
+    class _T:
+        pass
+    t = _T()
+    t.db = db_open("tt")
+    t.hist, t.learn = SetHistory(t.db), TTLearn(t.db)
+    auto_tune(t)
+    parts = [f"# Отчёт сканера · {datetime.now():%Y-%m-%d %H:%M}", "## Автопилот", auto_report(t),
+             "## Сеты по номеру", setno_report(t.db), "## Лесенки по ставкам", lad_report(t.db),
+             "## Обучение", t.learn.stats(),
+             "## Сравнение видов спорта", compare_report()]
+    try:
+        parts += ["## Кэфы", "\n".join(odds_lines(t.db))]
+    except Exception as e:
+        parts.append(f"(кэфы: {e!r})")
+    print("\n\n".join(str(x) for x in parts))
+
+
 def autopilot_cli():
     class _T:
         pass
@@ -7216,7 +7235,7 @@ if __name__ == "__main__":
         BOARD = False
         C = {k: "" for k in C}
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "setno": lambda: print(setno_report()), "autopilot": autopilot_cli, "tg": tg_check, "compare": lambda: print(compare_report()), "ladders": lambda: print(SetHistory(db_open("tt")).ladder_report() + "\n\n" + lad_report(db_open("tt"))),
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "setno": lambda: print(setno_report()), "autopilot": autopilot_cli, "export": export_report, "tg": tg_check, "compare": lambda: print(compare_report()), "ladders": lambda: print(SetHistory(db_open("tt")).ladder_report() + "\n\n" + lad_report(db_open("tt"))),
          "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check, "api": api_check, "daily": daily_cmd}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
