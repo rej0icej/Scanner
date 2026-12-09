@@ -51,7 +51,7 @@ HL_SCAN_EVERY = 900      # раз в 15 мин сам смотрит самый 
 # --- VALUE-модель ---
 BANK = 10000             # банк (меняется через setup)
 EV_MIN = 6               # сообщать, если ожидаемая доходность >= 6%
-VALUE_ODDS = (1.40, 4.00)
+VALUE_ODDS = (1.70, 4.00)
 VALUE_MIN, VALUE_MAX = 15, 85
 BLEND = 0.5              # доля модели в оценке, остальное — рынок
 PRIOR_GOALS, PRIOR_W = 2.6, 30
@@ -73,7 +73,7 @@ TT_SWING_FROM, TT_SWING_TO = 0.40, 0.65               # ПЕРЕЛОМ: шанс
 # --- Настольный теннис ---
 TT_ON = True             # сканировать настольный теннис (те же данные Фонбета, без доп. трафика)
 TT_EV_MIN = 8            # value по теннису — от +8% (модель проще, порог выше)
-TT_ODDS = (1.30, 4.00)
+TT_ODDS = (1.70, 4.00)
 TT_MIN_POINTS = 18       # не считать value, пока в матче сыграно меньше очков
 TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель (подбирается сам по базе)
 TT_PRIOR_GRID = (15, 25, 40, 60, 90, 130)
@@ -3149,7 +3149,10 @@ DEC_RULE_MIN = 60        # переключаться не раньше, чем 
 DEC_RULE_NAME = {"ev": "по выгоде кэфа", "p": "по вероятности"}
 
 
-DEC_CLASSIC = True        # решения «как в 14:30»: по шансу 65% / 57%, без фильтров по кэфу, рынкам и поправки на точность
+DEC_CONTRA = True         # против рынка: только кэф от 1.70 и только где наш шанс выше, чем у букмекера
+CONTRA_ODD = 1.70
+CONTRA_CARE, CONTRA_TAKE = 0.03, 0.08   # наш шанс выше рыночного (1/кэф) на 3 п.п. — 🟡, на 8 п.п. — 🟢
+DEC_CLASSIC = False       # решения «как в 14:30»: по шансу 65% / 57%, без фильтров по кэфу, рынкам и поправки на точность
 DEC_C_TAKE = {2: 0.65, 3: 0.55}
 DEC_C_CARE = {2: 0.57, 3: 0.47}
 DEC_C_ODD_FLOOR = 1.30    # улучшение: кэфы ниже 1.30 в плюс не выводят — такие решения молча ⚪
@@ -3169,6 +3172,11 @@ def pick2(fav, dog):
     """Фаворит по модели или андердог: если на фаворита кэф занижен, а на андердога завышен
     настолько, что ставка на андердога в плюс (EV от DOG_EV) — кандидат андердог с пометкой 🐶."""
     e = _ev(dog)
+    if DEC_CONTRA:
+        ok = lambda c: c and len(c) > 4 and c[4] and CONTRA_ODD <= c[4] <= DOG_ODDS[1]
+        ef = _edge(fav[1], fav[4]) if ok(fav) else -1
+        ed = _edge(dog[1], dog[4]) if ok(dog) else -1
+        return ("🐶 " + dog[0],) + tuple(dog[1:]) if ed > ef and ed >= CONTRA_CARE else fav
     if DEC_CLASSIC:
         return fav
     if e is not None and e * 100 >= DOG_EV and DOG_ODDS[0] <= dog[4] <= DOG_ODDS[1]:
@@ -3178,9 +3186,18 @@ def pick2(fav, dog):
 
 def dog3(probs, odds, names, label, keyf):
     """Исход 1Х2: лучший не-фаворитный исход, если кэф на него завышен (EV от DOG_EV)."""
-    if DEC_CLASSIC:
+    if DEC_CLASSIC and not DEC_CONTRA:
         return None
     fav = max(range(3), key=lambda i: probs[i])
+    if DEC_CONTRA:
+        best = None
+        for i in range(3):
+            if i != fav and odds[i] and CONTRA_ODD <= odds[i] <= DOG_ODDS[1] and probs[i] - 1 / odds[i] >= CONTRA_CARE:
+                e = probs[i] - 1 / odds[i]
+                if best is None or e > best[0]:
+                    best = (e, (f"🐶 {label} — {names[i]}", probs[i], 3, keyf(i), odds[i]))
+        fe = probs[fav] - 1 / odds[fav] if odds[fav] and odds[fav] >= CONTRA_ODD else -1
+        return best[1] if best and best[0] > fe else None
     best = None
     for i in range(3):
         if i == fav or not odds[i]:
@@ -3205,6 +3222,8 @@ def tot2(label, line, pover, o_over, o_under, raw=None):
 
 def odd_from(p):
     """С какого кэфа брать: не ниже 1.60 и не ниже справедливого + 5%."""
+    if DEC_CONTRA:
+        return max(CONTRA_ODD, 1 / max(0.05, p - CONTRA_CARE))
     if DEC_CLASSIC:
         return max(DEC_C_ODD_FLOOR, 1 / p)
     return max(DEC_ODD_MIN, DEC_VALUE / p)
@@ -3216,6 +3235,55 @@ def odd_hint(p):
 
 def DEC_DOG_EV():
     return DOG_EV
+
+
+def qual(p, odd):
+    """Подходящая ставка по текущему режиму (для статистики рынков и сравнения видов спорта)."""
+    if not (odd and p):
+        return False
+    if DEC_CONTRA:
+        return odd >= CONTRA_ODD and p - 1 / odd >= CONTRA_CARE
+    return odd >= DEC_ODD_MIN and p * odd >= DEC_VALUE
+
+
+def qual_name():
+    return f"кэф от {CONTRA_ODD:.2f}, против рынка" if DEC_CONTRA else f"кэф от {DEC_ODD_MIN:.2f}, value"
+
+
+def _edge(p, odd):
+    return p - 1 / odd
+
+
+def _dec_contra(cands, risky, rule):
+    best = None
+    for c in cands:
+        if not c or c[1] is None:
+            continue
+        label, p, n, key = c[:4]
+        odd = c[4] if len(c) > 4 else None
+        raw = c[5] if len(c) > 5 else None
+        ev = (p * odd - 1) * 100 if odd else None
+        if odd:
+            e = _edge(p, odd)
+            if odd < CONTRA_ODD:
+                lvl, why = "ПРОПУСК", f"кэф {odd} ниже {CONTRA_ODD:.2f}"
+            elif e >= CONTRA_TAKE:
+                lvl, why = "БРАТЬ", f"рынок недооценивает: у Фонбета {1 / odd:.0%}, у нас {p:.0%}"
+            elif e >= CONTRA_CARE:
+                lvl, why = "ОСТОРОЖНО", f"рынок недооценивает: у Фонбета {1 / odd:.0%}, у нас {p:.0%}"
+            else:
+                lvl, why = "ПРОПУСК", "рынок оценивает так же или выше — против него не идём"
+        else:
+            e = _edge(p, CONTRA_ODD)
+            lvl, why = ("ОСТОРОЖНО", "кэфа ещё нет") if e >= CONTRA_CARE else ("ПРОПУСК", "")
+        if risky and lvl == "БРАТЬ":
+            lvl, why = "ОСТОРОЖНО", "лига с риском договорных"
+        d = {"lvl": lvl, "label": label, "p": p, "key": key, "risky": risky, "odd": odd, "ev": ev, "why": why,
+             "rule": rule, "raw": raw}
+        score = (LVL_RANK[lvl], e)
+        if best is None or score > best[0]:
+            best = (score, d)
+    return best[1] if best else None
 
 
 def _dec_classic(cands, risky, rule):
@@ -3242,6 +3310,8 @@ def _dec_classic(cands, risky, rule):
 
 
 def _dec_one(cands, risky, rule):
+    if DEC_CONTRA:
+        return _dec_contra(cands, risky, rule)
     if DEC_CLASSIC:
         return _dec_classic(cands, risky, rule)
     best = None
@@ -3397,11 +3467,11 @@ def compare_report():
             continue
         act = [r for r in rows if r[0] != "ПРОПУСК"]
         hit = sum(r[4] for r in act) / len(act) if act else None
-        val = [(o, k) for _, _, p, o, k in rows if o and p and o >= DEC_ODD_MIN and p * o >= DEC_VALUE]
+        val = [(o, k) for _, _, p, o, k in rows if qual(p, o)]
         n, w, roi, se = _roi(val)
         mk = {}
         for _, lb, p, o, k in rows:
-            if o and p and o >= DEC_ODD_MIN and p * o >= DEC_VALUE:
+            if qual(p, o):
                 mk.setdefault(mkt_type(lb), []).append((o, k))
         res.append((title, len(rows), len(act), hit, n, w, roi, se,
                     {t: _roi(v) for t, v in mk.items() if len(v) >= 10}))
@@ -3420,9 +3490,9 @@ def compare_report():
                 verdict = "❌ минус подтверждён"
             else:
                 verdict = "≈ около нуля — пока не ясно"
-            out.append(f"  кэф от 1.60 + value: {n} ст., заходит {w:.0%}, ROI {roi:+.1%} (±{2 * se:.0%}) → {verdict}")
+            out.append(f"  {qual_name()}: {n} ст., заходит {w:.0%}, ROI {roi:+.1%} (±{2 * se:.0%}) → {verdict}")
         else:
-            out.append("  ставок с кэфом от 1.60 и value пока нет")
+            out.append(f"  ставок ({qual_name()}) пока нет")
         if mk:
             out.append("  по рынкам: " + " · ".join(f"{t} {v[0]} ст. ROI {v[2]:+.0%}" for t, v in sorted(mk.items())))
     best = [r for r in res if r[4] >= 30 and r[6] - 2 * r[7] > 0]
@@ -3719,7 +3789,7 @@ def mkt_stats(db):
     except sqlite3.Error:
         rows = []
     for label, p, odd, ok in rows:
-        if not (odd and p and odd >= DEC_ODD_MIN and p * odd >= DEC_VALUE):
+        if not qual(p, odd):
             continue
         r = res.setdefault(mkt_type(label), [0, 0, 0.0])
         if r[0] >= MKT_WIN:
@@ -3863,7 +3933,7 @@ def mkt_lines(db):
     st = [(k, v) for k, v in sorted(mkt_stats(db).items()) if v[0] >= 5]
     if not st:
         return ""
-    return "Рынки (кэф от 1.60, value, ставка 1): " + " · ".join(
+    return f"Рынки ({qual_name()}, ставка 1): " + " · ".join(
         f"{k} {n} ст., ROI {r:+.0%}" + (" ⛔ отключён" if n >= MKT_MIN and r <= MKT_ROI else
                                        " (мало)" if n < MKT_MIN else "") for k, (n, a, r) in st)
 
