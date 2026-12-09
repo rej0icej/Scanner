@@ -96,10 +96,12 @@ VALUE_MUTE_N, VALUE_MUTE_ROI = 40, -5   # VALUE-рынок в минусе (ROI 
 LEARN_L2 = 0.02           # осторожность обучения (тянет веса к «модель и рынок пополам»)
 HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
 FORECASTS = "all"        # прогнозы в Telegram: "all" — все, "hot" — только с 🔥, "off" — не слать
-FB_PRE_WINDOW = 1800     # футбол: прогноз до начала для матчей в ближайшие 30 мин
+PRE_STAGES = (30, 20, 10, 5)   # прогноз ДО начала — за 30, 20, 10 и 5 мин (все виды спорта)
+PRE_CHANGE = 0.04        # за 20 и 10 мин — только если шанс сдвинулся на 4 п.п.+ (за 30 и 5 — всегда)
+FB_PRE_WINDOW = 1860     # футбол: прогноз до начала для матчей в ближайшие 30 мин
 FB_PRE_SEND = 900        # ... слать за 15 мин до начала
 FB_LIVE_FC = (15, 30, 45, 60, 75)   # футбол: прогноз по ходу матча на этих минутах (45 = перерыв)   # что слать в Telegram; СЕРИЯ и КАМБЭК — только на табло и в базу (это не ставки)
-TT_PRE_WINDOW = 1800     # прогноз до начала: матчи, которые начнутся в ближайшие 30 мин
+TT_PRE_WINDOW = 1860     # прогноз до начала: матчи, которые начнутся в ближайшие 30 мин
 TT_PRE_SEND = 600        # слать ПРОГНОЗ в Telegram за 10 мин до начала (только если расходимся с рынком)
 TT_PRE_EDGE = 0.08       # ...на 8 п.п. и больше по шансу на матч
 TT_ELO_K, TT_ELO_MIN, TT_ELO_W = 12, 30, 60   # рейтинг игроков по своей базе: шаг, мин. сетов, «вес»
@@ -952,6 +954,27 @@ def fb_probs(m, st=None, full=94):
             "none": 1 - anyg, "g10": 1 - math.exp(-lam * min(10.0, rem) / rem), "src": src}
 
 
+def pre_stage(left):
+    """Этап предматча: 30/20/10/5 — ближайший, в который уже попали (None — рано или уже начался)."""
+    st = [x for x in PRE_STAGES if 0 < left <= x * 60 + 30]
+    return min(st) if st else None
+
+
+def pre_gate(store, mid, stage, p):
+    """Слать ли прогноз этого этапа: каждый этап один раз; промежуточные — только если шанс заметно сдвинулся."""
+    d = store.setdefault(mid, {"sent": set(), "p": None})
+    if len(store) > 5000:
+        store.clear()
+        d = store.setdefault(mid, {"sent": set(), "p": None})
+    if stage in d["sent"]:
+        return False
+    d["sent"].add(stage)
+    if stage in (max(PRE_STAGES), min(PRE_STAGES)) or d["p"] is None or p is None or abs(p - d["p"]) >= PRE_CHANGE:
+        d["p"] = p
+        return True
+    return False
+
+
 def logit(p):
     p = min(0.999, max(0.001, p))
     return math.log(p / (1 - p))
@@ -1451,17 +1474,33 @@ class TTLearn:
         self.db = db
         db.execute("""CREATE TABLE IF NOT EXISTS tt_pred(ts REAL, id INT, stage INT, kind TEXT, risky INT,
                       pm REAL, pk REAL, pf REAL, y REAL, PRIMARY KEY(id, stage, kind))""")
+        for col in ("c1", "c2"):
+            try:
+                db.execute(f"ALTER TABLE tt_pred ADD COLUMN {col} REAL DEFAULT 0")
+            except sqlite3.Error:
+                pass
         self.w, self.n, self.bias, self.fit_ts, self.rep_ts = {}, {}, {}, 0, time.time()
         self.vroi = {}
         self.fit()
 
     @staticmethod
-    def feats(pm, pk):
-        return [1.0, logit(pm), logit(pk if pk is not None else pm)]
+    def ctx(t):
+        """«Лесенка»: каким был прошлый сет — разница очков (за 1-го игрока, −1…1) и был ли «больше-меньше» (10:10+)."""
+        if not t.get("done"):
+            return 0.0, 0.0
+        a, b = t["done"][-1]
+        return max(-1.0, min(1.0, (a - b) / 11)), 1.0 if min(a, b) >= 10 else 0.0
+
+    @staticmethod
+    def feats(pm, pk, c1=0.0, c2=0.0):
+        lk = logit(pk if pk is not None else pm)
+        return [1.0, logit(pm), lk, c1 or 0.0, (c2 or 0.0) * lk]
 
     def log(self, t, stage, kind, pm, pk, pf):
-        self.db.execute("INSERT OR IGNORE INTO tt_pred VALUES(?,?,?,?,?,?,?,?,NULL)",
-                        (time.time(), t["id"], stage, kind, int(bool(t.get("risky"))), pm, pk, pf))
+        c1, c2 = self.ctx(t) if kind == "set" else (0.0, 0.0)
+        self.db.execute("INSERT OR IGNORE INTO tt_pred(ts, id, stage, kind, risky, pm, pk, pf, y, c1, c2) "
+                        "VALUES(?,?,?,?,?,?,?,?,NULL,?,?)",
+                        (time.time(), t["id"], stage, kind, int(bool(t.get("risky"))), pm, pk, pf, c1, c2))
 
     def resolve(self, mid, kind, y, stage=None):
         q = "UPDATE tt_pred SET y=? WHERE id=? AND kind=? AND y IS NULL"
@@ -1473,24 +1512,26 @@ class TTLearn:
 
     def fit(self):
         for kind in ("set", "match"):
-            rows = self.db.execute("SELECT pm, pk, y FROM tt_pred WHERE kind=? AND y IS NOT NULL "
+            rows = self.db.execute("SELECT pm, pk, y, c1, c2 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
                                    "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
             self.n[kind] = len(rows)
             if len(rows) < LEARN_MIN:
                 self.w.pop(kind, None)
                 continue
-            prior = [0.0, BLEND, 1 - BLEND]
+            prior = [0.0, BLEND, 1 - BLEND, 0.0, 0.0]
             w = list(self.w.get(kind, prior))
-            X = [self.feats(pm, pk) for pm, pk, _ in rows]
-            Y = [y for _, _, y in rows]
+            if len(w) != len(prior):
+                w = list(prior)
+            X = [self.feats(pm, pk, c1, c2) for pm, pk, _, c1, c2 in rows]
+            Y = [y for _, _, y, _, _ in rows]
             n = len(rows)
             for _ in range(200):
-                g = [0.0, 0.0, 0.0]
+                g = [0.0] * 5
                 for x, y in zip(X, Y):
                     e = sigm(sum(a * b for a, b in zip(w, x))) - y
-                    for j in range(3):
+                    for j in range(5):
                         g[j] += e * x[j]
-                w = [w[j] - 0.5 * (g[j] / n + LEARN_L2 * (w[j] - prior[j])) for j in range(3)]
+                w = [w[j] - 0.5 * (g[j] / n + LEARN_L2 * (w[j] - prior[j])) for j in range(5)]
             self.w[kind] = w
         for r in (0, 1):
             rows = self.db.execute("SELECT y - pm FROM tt_pred WHERE kind='total' AND risky=? AND y IS NOT NULL "
@@ -1520,11 +1561,11 @@ class TTLearn:
         if time.time() - self.fit_ts > LEARN_EVERY:
             self.fit()
 
-    def combine(self, kind, pm, pk):
+    def combine(self, kind, pm, pk, ctx=(0.0, 0.0)):
         w = self.w.get(kind)
         if not w:
             return pm if pk is None else BLEND * pm + (1 - BLEND) * pk
-        return sigm(sum(a * b for a, b in zip(w, self.feats(pm, pk))))
+        return sigm(sum(a * b for a, b in zip(w, self.feats(pm, pk, *ctx))))
 
     def tbias(self, risky):
         return self.bias.get(int(bool(risky)), 0.0)
@@ -1533,20 +1574,22 @@ class TTLearn:
         """Точность: как часто фаворит прогноза побеждал; ошибка (Brier) у модели, рынка и итоговая; тотал."""
         out = []
         for kind, title in (("set", "Следующий сет"), ("match", "Матч")):
-            rows = self.db.execute("SELECT pm, pk, pf, y FROM tt_pred WHERE kind=? AND y IS NOT NULL "
+            rows = self.db.execute("SELECT pm, pk, pf, y, c1, c2 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
                                    "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
+            cx = [(c1 or 0.0, c2 or 0.0) for *_, c1, c2 in rows]
+            rows = [r[:4] for r in rows]
             if not rows:
                 out.append(f"{title}: пока нет проверенных прогнозов")
                 continue
             n = len(rows)
             hit = sum(1 for _, _, pf, y in rows if (pf >= 0.5) == (y == 1)) / n
             bf = sum((pf - y) ** 2 for _, _, pf, y in rows) / n
-            wk = [(pm, pk, y) for pm, pk, _, y in rows if pk is not None]
+            wk = [(pm, pk, y, c) for (pm, pk, _, y), c in zip(rows, cx) if pk is not None]
             vs = ""
             if wk:
-                bm = sum((pm - y) ** 2 for pm, _, y in wk) / len(wk)
-                bk = sum((pk - y) ** 2 for _, pk, y in wk) / len(wk)
-                bl = sum((self.combine(kind, pm, pk) - y) ** 2 for pm, pk, y in wk) / len(wk)
+                bm = sum((pm - y) ** 2 for pm, _, y, _ in wk) / len(wk)
+                bk = sum((pk - y) ** 2 for _, pk, y, _ in wk) / len(wk)
+                bl = sum((self.combine(kind, pm, pk, c) - y) ** 2 for pm, pk, y, c in wk) / len(wk)
                 best = "обучение лучше рынка ✅" if bl < bk - 0.001 else ("на уровне рынка" if bl <= bk + 0.001
                                                                          else "рынок пока точнее ❗")
                 vs = f"\n  ошибка: модель {bm:.3f} · рынок {bk:.3f} · после обучения {bl:.3f} → {best}"
@@ -1558,7 +1601,16 @@ class TTLearn:
                     cal.append(f"{lo * 100:.0f}–{min(hi, 1) * 100:.0f}%: сбылось {sum(x for _, x in b) / len(b) * 100:.0f}% "
                                f"из {len(b)}")
             w = self.w.get(kind)
-            ws = (f"\n  веса: модель {w[1]:.2f} · рынок {w[2]:.2f}" if w
+            ladder = ""
+            if w and kind == "set":
+                d1 = "тот, кто выиграл прошлый сет крупно, чаще берёт и следующий" if w[3] > 0.05 else \
+                     "после крупной победы в сете следующий чаще берёт соперник (лесенка)" if w[3] < -0.05 else \
+                     "разгромный прошлый сет на следующий не влияет"
+                d2 = "после сета на «больше-меньше» фаворит следующего сета надёжнее" if w[4] > 0.05 else \
+                     "после сета на «больше-меньше» следующий сет непредсказуемее" if w[4] < -0.05 else \
+                     "«больше-меньше» в прошлом сете не влияет"
+                ladder = f"\n  лесенка: {d1}; {d2} (веса {w[3]:+.2f} / {w[4]:+.2f})"
+            ws = (f"\n  веса: модель {w[1]:.2f} · рынок {w[2]:.2f}{ladder}" if w
                   else f"\n  обучение включится с {LEARN_MIN} прогнозов (сейчас {n})")
             out.append(f"{title}: проверено {n}, фаворит прогноза выиграл в {hit * 100:.0f}% (ошибка {bf:.3f})"
                        + vs + ws + ("\n  калибровка: " + "; ".join(cal) if cal else ""))
@@ -1916,7 +1968,7 @@ class TTScanner:
         so = t["sets_odds"].get(t["cur_no"])
         mk = (1 / so[0]) / (1 / so[0] + 1 / so[1]) if so else None
         pm = tt_set_prob(*t["cur"], self.set_adjust(t, pr["point"])[2])     # своя модель, без рынка
-        pr["set"] = self.learn.combine("set", pm, mk)
+        pr["set"] = self.learn.combine("set", pm, mk, TTLearn.ctx(t))
         mkm = (1 / t["p1"]) / (1 / t["p1"] + 1 / t["p2"]) if t["p1"] and t["p2"] else None
         self.learn.log(t, t["cur_no"], "set", pm, mk, pr["set"])
         self.learn.log(t, t["cur_no"], "match", pr["match_raw"], mkm, pr["match"])
@@ -1936,7 +1988,13 @@ class TTScanner:
             return
         start = t.get("start") or 0
         left = start - time.time() if start else 0
-        if start and left > TT_PRE_SEND:
+        stage = pre_stage(left) if start else min(PRE_STAGES)
+        if not stage or not pre_gate(self.__dict__.setdefault("pre_gate", {}), t["id"], stage, fc["match"]):
+            return
+        if left > TT_PRE_SEND:      # ранние этапы — только прогноз (записываем и ставим ближе к началу)
+            when = f" ~{max(0, round(left / 60))} мин"
+            self.send(t, "ПРОГНОЗ", f"До начала{when}.\n" + tt_fc_line(t)
+                      + "".join("\n• " + w for w in fc["why"]), (t["id"], "pre", stage, ""))
             return
         self.learn.log(t, 1, "set", fc["set"], fc["smkt"], self.learn.combine("set", fc["set"], fc["smkt"]))
         self.learn.log(t, 0, "match", fc["match"], fc["mkt"], self.learn.combine("match", fc["match"], fc["mkt"]))
@@ -1945,7 +2003,7 @@ class TTScanner:
         if not fc["elo"] or abs(edge) < TT_PRE_EDGE:
             when = f" ~{max(0, round(left / 60))} мин" if start else ""
             self.send(t, "ПРОГНОЗ", f"До начала{when}.\n" + tt_fc_line(t)
-                      + "".join("\n• " + w for w in fc["why"]), (t["id"], "pre", ""))
+                      + "".join("\n• " + w for w in fc["why"]), (t["id"], "pre", stage, ""))
             return
         fav, odd = (t["t1"], t["p1"]) if edge > 0 else (t["t2"], t["p2"])
         pm = fc["match"] if edge > 0 else 1 - fc["match"]
@@ -1968,7 +2026,7 @@ class TTScanner:
                           f"EV +{ev:.0f}% · ставка {stake} · брать от {round((1 + TT_EV_MIN / 100) / p, 2)}",
                           (t["id"], "pre-value"))
                 return
-        self.send(t, "ПРОГНОЗ", text, (t["id"], "pre", "hot"))
+        self.send(t, "ПРОГНОЗ", text, (t["id"], "pre", stage, "hot"))
 
     def model(self, t):
         pa = sum(a for a, b in t["done"]) + t["cur"][0]
@@ -2006,7 +2064,8 @@ class TTScanner:
             mk1 = (1 / o1) / (1 / o1 + 1 / o2)
             if self.db.execute("SELECT 1 FROM bets WHERE id=? AND market=? LIMIT 1", (t["id"], market)).fetchone():
                 continue          # по этому рынку уже есть ставка — не ставим ещё раз (и на соперника тоже)
-            pl1 = self.learn.combine("match" if market == "ТТ Матч" else "set", pm, mk1)
+            pl1 = (self.learn.combine("match", pm, mk1) if market == "ТТ Матч"
+                   else self.learn.combine("set", pm, mk1, TTLearn.ctx(t)))
             for sel, odd, pmod, pmkt, name in (("П1", o1, pm, mk1, t["t1"]), ("П2", o2, 1 - pm, 1 - mk1, t["t2"])):
                 p = pl1 if sel == "П1" else 1 - pl1
                 ev = (p * odd - 1) * 100
@@ -2257,9 +2316,12 @@ class SportScanner:
             live = str(e.get("place", "live")).lower() == "live"
             st = e.get("startTime") or 0
             if not live:
-                if 0 < st - now < FB_PRE_SEND:
+                stage = pre_stage(st - now)
+                if stage:
                     m = self.parse(e, line.miscs.get(e["id"]) or {}, line, False, segs[e["sportId"]])
-                    self.fc(m, "pre", f"До начала (старт {datetime.fromtimestamp(st):%H:%M})")
+                    p = (1 / m["p1"]) / (1 / m["p1"] + 1 / m["p2"]) if m["p1"] and m["p2"] else None
+                    if pre_gate(self.__dict__.setdefault("pre_gate", {}), m["id"], stage, p):
+                        self.fc(m, f"pre{stage}", f"За {stage} мин до начала (старт {datetime.fromtimestamp(st):%H:%M})")
                 continue
             misc = line.miscs.get(e["id"])
             if not misc:
@@ -2418,12 +2480,17 @@ class Scanner:
     def pre(self, upcoming):
         """Футбол ДО начала: за 15 мин до старта — исход, голы, первый гол, тотал, счёт."""
         now = time.time()
+        gate = self.__dict__.setdefault("pre_gate", {})
         for m in upcoming:
-            if not (m["p1"] and m["tline"]) or (m.get("start") or 0) - now > FB_PRE_SEND:
+            stage = pre_stage((m.get("start") or 0) - now)
+            if not (m["p1"] and m["tline"]) or not stage:
+                continue
+            p = (1 / m["p1"]) / (1 / m["p1"] + 1 / m["p2"] + (1 / m["x"] if m["x"] else 0)) if m["p2"] else None
+            if not pre_gate(gate, m["id"], stage, p):
                 continue
             m["pr"] = fb_probs(m)
             when = datetime.fromtimestamp(m["start"]).strftime("%H:%M") if m.get("start") else "скоро"
-            self.fc_send(m, "pre", f"до начала (старт {when})")
+            self.fc_send(m, f"pre{stage}", f"за {stage} мин до начала (старт {when})")
 
     def live_fc(self, m, prev, now):
         """Футбол по ходу: прогноз на 15/30/60/75-й минуте и в перерыве."""
