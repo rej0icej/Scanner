@@ -77,6 +77,7 @@ TT_ODDS = (1.30, 4.00)
 TT_MIN_POINTS = 18       # не считать value, пока в матче сыграно меньше очков
 TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель (подбирается сам по базе)
 TT_PRIOR_GRID = (15, 25, 40, 60, 90, 130)
+TT_LATE_SHIFT = 0.08     # поправка по ходу сета приходит, если прогноз на следующий сет сдвинулся на 8+ п.п.
 TT_PRIOR_MIN = 300       # сыгранных сетов в базе, после которых вес подбирается автоматически
 TT_RUN = 5               # СЕРИЯ: столько очков подряд
 SPORTS_ON = {"hockey": True, "tennis": True}   # хоккей и большой теннис (бета)
@@ -1861,7 +1862,7 @@ class TTLearn:
         self.db = db
         db.execute("""CREATE TABLE IF NOT EXISTS tt_pred(ts REAL, id INT, stage INT, kind TEXT, risky INT,
                       pm REAL, pk REAL, pf REAL, y REAL, PRIMARY KEY(id, stage, kind))""")
-        for col in ("c1", "c2", "line", "c3", "c4", "c5"):
+        for col in ("c1", "c2", "line", "c3", "c4", "c5", "c6", "c7"):
             try:
                 db.execute(f"ALTER TABLE tt_pred ADD COLUMN {col} REAL DEFAULT 0")
             except sqlite3.Error:
@@ -1917,8 +1918,12 @@ class TTLearn:
         c3 — счёт по сетам (s1 − s2) / 3, c4 — кто взял прошлый сет (+1 / −1),
         c5 — серия сетов подряд у одного игрока (+ у 1-го, − у 2-го) / 3."""
         done = t.get("done") or []
+        a0, b0 = t.get("cur") or (0, 0)
+        c6 = max(-1.0, min(1.0, (a0 - b0) / 11)) if t.get("started") else 0.0     # счёт идущего сета
+        d1, d2 = t.get("cdef") or (0, 0)        # самое большое отставание каждого в идущем сете
+        c7 = 1.0 if d1 >= 4 and a0 >= b0 else -1.0 if d2 >= 4 and b0 >= a0 else 0.0   # камбэк по ходу сета
         if not done:
-            return 0.0, 0.0, 0.0, 0.0, 0.0
+            return 0.0, 0.0, 0.0, 0.0, 0.0, c6, c7
         a, b = done[-1]
         w = [1 if x > y else -1 for x, y in done]
         run = 0
@@ -1927,17 +1932,17 @@ class TTLearn:
                 break
             run += v
         return (max(-1.0, min(1.0, (a - b) / 11)), 1.0 if min(a, b) >= 10 else 0.0,
-                max(-1.0, min(1.0, sum(w) / 3)), float(w[-1]), max(-1.0, min(1.0, run / 3)))
+                max(-1.0, min(1.0, sum(w) / 3)), float(w[-1]), max(-1.0, min(1.0, run / 3)), c6, c7)
 
     @staticmethod
-    def feats(pm, pk, c1=0.0, c2=0.0, c3=0.0, c4=0.0, c5=0.0):
+    def feats(pm, pk, c1=0.0, c2=0.0, c3=0.0, c4=0.0, c5=0.0, c6=0.0, c7=0.0):
         lk = logit(pk if pk is not None else pm)
-        return [1.0, logit(pm), lk, c1 or 0.0, (c2 or 0.0) * lk, c3 or 0.0, c4 or 0.0, c5 or 0.0]
+        return [1.0, logit(pm), lk, c1 or 0.0, (c2 or 0.0) * lk, c3 or 0.0, c4 or 0.0, c5 or 0.0, c6 or 0.0, c7 or 0.0]
 
     def log(self, t, stage, kind, pm, pk, pf):
-        c = self.ctx(t) if kind == "set" else (0.0,) * 5
-        self.db.execute("INSERT OR IGNORE INTO tt_pred(ts, id, stage, kind, risky, pm, pk, pf, y, c1, c2, c3, c4, c5) "
-                        "VALUES(?,?,?,?,?,?,?,?,NULL,?,?,?,?,?)",
+        c = self.ctx(t) if kind in ("set", "next") else (0.0,) * 7
+        self.db.execute("INSERT OR IGNORE INTO tt_pred(ts, id, stage, kind, risky, pm, pk, pf, y, c1, c2, c3, c4, c5, c6, c7) "
+                        "VALUES(?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?)",
                         (time.time(), t["id"], stage, kind, int(bool(t.get("risky"))), pm, pk, pf, *c))
 
     def resolve(self, mid, kind, y, stage=None):
@@ -1963,14 +1968,14 @@ class TTLearn:
             self.tune_prior()
         except Exception as e:
             LOG.append(f"⚠️ подбор веса: {e}")
-        for kind in ("set", "match", "tover"):
-            rows = self.db.execute("SELECT pm, pk, y, c1, c2, c3, c4, c5 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
+        for kind in ("set", "next", "match", "tover"):
+            rows = self.db.execute("SELECT pm, pk, y, c1, c2, c3, c4, c5, c6, c7 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
                                    "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
             self.n[kind] = len(rows)
             if len(rows) < LEARN_MIN:
                 self.w.pop(kind, None)
                 continue
-            prior = [0.0, BLEND, 1 - BLEND, 0.0, 0.0, 0.0, 0.0, 0.0]
+            prior = [0.0, BLEND, 1 - BLEND] + [0.0] * 7
             w = list(self.w.get(kind, prior))
             if len(w) != len(prior):
                 w = list(prior)
@@ -1987,7 +1992,7 @@ class TTLearn:
             self.w[kind] = w
         # калибровка: когда говорили «60–70%», как часто сбывалось на деле
         self.cal = {}
-        for kind in ("set", "match", "tover"):
+        for kind in ("set", "next", "match", "tover"):
             tab = {}
             for pf, y in self.db.execute("SELECT pf, y FROM tt_pred WHERE kind=? AND y IS NOT NULL AND pf IS NOT NULL "
                                          "ORDER BY ts DESC LIMIT 6000", (kind,)):
@@ -2055,8 +2060,9 @@ class TTLearn:
     def stats(self):
         """Точность: как часто фаворит прогноза побеждал; ошибка (Brier) у модели, рынка и итоговая; тотал."""
         out = []
-        for kind, title in (("set", "Следующий сет"), ("match", "Матч"), ("tover", "Тотал очков (больше/меньше линии)")):
-            rows = self.db.execute("SELECT pm, pk, pf, y, c1, c2, c3, c4, c5 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
+        for kind, title in (("set", "Следующий сет"), ("next", "Следующий сет по ходу идущего (для себя)"),
+                            ("match", "Матч"), ("tover", "Тотал очков (больше/меньше линии)")):
+            rows = self.db.execute("SELECT pm, pk, pf, y, c1, c2, c3, c4, c5, c6, c7 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
                                    "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
             cx = [tuple(c or 0.0 for c in r[4:]) for r in rows]
             rows = [r[:4] for r in rows]
@@ -2084,6 +2090,12 @@ class TTLearn:
                                f"из {len(b)}")
             w = self.w.get(kind)
             ladder = ""
+            if w and kind == "next" and len(w) >= 10:
+                ladder = ("\n  по ходу сета: ведущий в идущем сете — "
+                          + ("чаще берёт и следующий" if w[8] > 0.05 else "чаще уступает следующий" if w[8] < -0.05 else "на следующий не влияет")
+                          + f" ({w[8]:+.2f}); отыгравшийся в сете — "
+                          + ("чаще берёт и следующий" if w[9] > 0.05 else "чаще уступает следующий" if w[9] < -0.05 else "на следующий не влияет")
+                          + f" ({w[9]:+.2f})")
             if w and kind == "set":
                 d1 = "тот, кто выиграл прошлый сет крупно, чаще берёт и следующий" if w[3] > 0.05 else \
                      "после крупной победы в сете следующий чаще берёт соперник (лесенка)" if w[3] < -0.05 else \
@@ -2132,6 +2144,8 @@ class TTScanner:
         self.db, self.tg = db, tg
         self.last, self.cool, self.runs, self.open = {}, {}, {}, {}
         self.p0 = {}         # id -> сила игрока по кэфам до матча (считаем один раз)
+        self.cdef = {}       # (id, сет) -> самое большое отставание каждого игрока в этом сете
+        self.late = set()    # (id, сет, фаза) — снимки «по ходу сета» уже записаны
         self.lows = {}       # (id, сет) -> минимальный шанс на сет у каждого игрока (для табло)
         self.cps = {}        # (id, сет) -> шанс в контрольной точке (для статистики камбэков)
         self.hist = SetHistory(db)
@@ -2234,7 +2248,17 @@ class TTScanner:
                 continue
             if prev and prev.get("fc"):
                 t["fc"] = prev["fc"]
+            dk = (t["id"], t["cur_no"])
+            d = self.cdef.setdefault(dk, [0, 0])
+            d[0], d[1] = max(d[0], t["cur"][1] - t["cur"][0]), max(d[1], t["cur"][0] - t["cur"][1])
+            t["cdef"] = tuple(d)
+            if len(self.cdef) > 3000:
+                self.cdef.clear()
             t["pr"] = self.probs(t)
+            try:
+                self.late_next(t)
+            except Exception as e:
+                LOG.append(f"⚠️ по ходу сета: {e} {err_where(e)}")
             if prev and sum(t["cur"]) <= 3 and (prev.get("cur_no") != t["cur_no"] or not prev.get("started")):
                 self.set_forecast(t)
             self.signals(t, prev)
@@ -2507,6 +2531,45 @@ class TTScanner:
         t["fc"] = {"key": key, "set": s, "smkt": s_mkt, "match": match, "mkt": mk, "elo": e is not None, "dist": dist, "why": why,
                    "tmean": mean, "tline": L, "tover": over}
         return t["fc"]
+
+    def late_next(self, t):
+        """По ходу идущего сета: как меняется счёт (кто ведёт, кто отыгрался) — для прогноза на следующий сет.
+        Пишет снимки для обучения (для себя). Когда обучение наберётся и прогноз заметно сдвинулся —
+        присылает одну короткую поправку перед перерывом."""
+        a, b = t["cur"]
+        phase = 2 if max(a, b) >= 9 else 1 if a + b >= 10 else 0
+        nxt = t["cur_no"] + 1
+        fut = dict((t.get("pr") or {}).get("future") or [])
+        if not phase or nxt not in fut or (t["id"], t["cur_no"], phase) in self.late:
+            return
+        self.late.add((t["id"], t["cur_no"], phase))
+        if len(self.late) > 20000:
+            self.late.clear()
+        _, wb, raw = fut[nxt]
+        so = t["sets_odds"].get(nxt)
+        mk = (1 / so[0]) / (1 / so[0] + 1 / so[1]) if so else None
+        q = self.learn.combine("next", raw, mk, TTLearn.ctx(t)) if self.learn.w.get("next") else wb
+        self.learn.log(t, nxt * 10 + phase, "next", raw, mk, q)
+        if phase != 2 or not self.learn.w.get("next"):
+            return            # пока учимся — молча
+        tr = self.track.get(t["id"])
+        sent = (tr or {}).get("sets", {}).get(nxt)
+        if sent is None:
+            return
+        q = self.learn.calib("set", q)
+        if abs(q - sent) < TT_LATE_SHIFT and (q >= 0.5) == (sent >= 0.5):
+            return
+        cand = (f"{nxt}-й сет — {t['t1'] if q >= 0.5 else t['t2']}", max(q, 1 - q), 2,
+                ("set", nxt, 1 if q >= 0.5 else 2), (so[0] if q >= 0.5 else so[1]) if so else None)
+        d = decide([cand], t["risky"])
+        if not d:
+            return
+        odd = f" @ {d['odd']}" if d.get("odd") else ""
+        text = (f"{self.short_head(t)}\n🔄 {nxt}-й сет (уточнено по ходу {t['cur_no']}-го, {a}:{b}): "
+                f"{d['label'].split(' — ', 1)[-1]} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
+        if self.send(t, "ПРОГНОЗ", text, (t["id"], "late", nxt, "hot"), short=True):
+            tr["sets"][nxt] = q
+            tr["dec"] = [x for x in tr.get("dec", []) if tuple(x.get("key", ()))[:2] != ("set", nxt)] + [d]
 
     def set_forecast(self, t):
         """В перерыве между сетами: кто возьмёт этот и следующие сеты, матч, тотал очков."""
@@ -2800,6 +2863,8 @@ class TTScanner:
         for i, (a, b) in enumerate(t["done"], start=1):
             if i > len(prev["done"]):
                 self.learn.resolve(t["id"], "set", 1 if a > b else 0, stage=i)
+                self.db.execute("UPDATE tt_pred SET y=? WHERE id=? AND kind='next' AND y IS NULL AND stage BETWEEN ? AND ?",
+                                (1 if a > b else 0, t["id"], i * 10, i * 10 + 9))
             if i > len(prev["done"]) and (t["id"], i) in self.cps:
                 self.hist.add_set(t, i, self.cps.pop((t["id"], i)), a > b)
             self.lows.pop((t["id"], i), None)
