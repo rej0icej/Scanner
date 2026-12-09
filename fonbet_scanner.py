@@ -2614,7 +2614,7 @@ class TTScanner:
         d = decide([cand], t["risky"])
         if not d:
             return
-        odd = f" @ {d['odd']}" if d.get("odd") else (f" · брать от {1.05 / d['p']:.2f}" if d["lvl"] != "ПРОПУСК" else "")
+        odd = f" @ {d['odd']}" if d.get("odd") else (odd_hint(d["p"]) if d["lvl"] != "ПРОПУСК" else "")
         text = (f"{self.short_head(t)}\n🔄 {nxt}-й сет (уточнено по ходу {t['cur_no']}-го, {a}:{b}): "
                 f"{d['label'].split(' — ', 1)[-1]} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
         if d["lvl"] != "ПРОПУСК":
@@ -2676,7 +2676,7 @@ class TTScanner:
                 for d in decs:
                     odd = f" @ {d['odd']}" if d.get("odd") else ""
                     if not d.get("odd") and d["lvl"] != "ПРОПУСК":
-                        odd = f" · брать от {1.05 / d['p']:.2f}"      # кэфа ещё нет — порог, ниже которого не брать
+                        odd = odd_hint(d["p"])      # кэфа ещё нет — в каком диапазоне брать
                     if d["key"][0] == "set":
                         rows.append(f"{d['key'][1]}-й сет: {d['label'].split(' — ', 1)[-1]} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
                     else:
@@ -3142,6 +3142,18 @@ DEC_RULE_MIN = 60        # переключаться не раньше, чем 
 DEC_RULE_NAME = {"ev": "по выгоде кэфа", "p": "по вероятности"}
 
 
+DEC_ODD_MIN, DEC_ODD_MAX = 1.60, 1.70     # 🟢/🟡 — только с кэфом в этом диапазоне
+
+
+def odd_from(p):
+    """С какого кэфа брать: не ниже 1.60 и не ниже справедливого + 5%."""
+    return max(DEC_ODD_MIN, 1.05 / p)
+
+
+def odd_hint(p):
+    return f" · брать от {odd_from(p):.2f} до {DEC_ODD_MAX:.2f}"
+
+
 def _dec_one(cands, risky, rule):
     best = None
     for c in cands:
@@ -3166,6 +3178,11 @@ def _dec_one(cands, risky, rule):
             lvl, why = "ПРОПУСК", f"лига с риском договорных — здесь нужен шанс от {DEC_TAKE[n]:.0%}"
         if risky and lvl == "БРАТЬ":
             lvl, why = "ОСТОРОЖНО", "лига с риском договорных"
+        if lvl != "ПРОПУСК":
+            if odd and not (DEC_ODD_MIN <= odd <= DEC_ODD_MAX):
+                lvl, why = "ПРОПУСК", f"кэф {odd} вне {DEC_ODD_MIN:.2f}–{DEC_ODD_MAX:.2f}"
+            elif not odd and odd_from(p) > DEC_ODD_MAX:
+                lvl, why = "ПРОПУСК", f"нужен кэф от {odd_from(p):.2f} — выше {DEC_ODD_MAX:.2f}"
         d = {"lvl": lvl, "label": label, "p": p, "key": key, "risky": risky, "odd": odd, "ev": ev, "why": why,
              "rule": rule, "raw": raw}
         if rule == "ev":
@@ -3330,7 +3347,7 @@ PICK_TTL = 300           # сравниваются все, что пришли 
 _DEC_RE = re.compile(r"^(🟢 БРАТЬ|🟡 ОСТОРОЖНО): (.+?)(?: @ ([\d.]+))? \((\d+)%[^)]*\)")
 _SKIP_RE = re.compile(r"^⚪ ПРОПУСК — .*?\(лучшее: (.+?) (\d+)%(?: @ ([\d.]+))?\)")
 _SPORT_ICON = {"🏓": "tt", "⚽": "fb", "🏒": "hockey", "🎾": "tennis"}
-_SHORT_RE = re.compile(r"^(?:💰 )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))?(?: · брать от [\d.]+)? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|⚪ ПРОПУСК)")
+_SHORT_RE = re.compile(r"^(?:💰 )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))?(?: · брать от [\d.]+(?: до [\d.]+)?)? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|⚪ ПРОПУСК)")
 
 
 def pick_parse(text):
