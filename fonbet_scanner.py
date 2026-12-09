@@ -46,6 +46,15 @@ VALUE_MIN, VALUE_MAX = 15, 85
 BLEND = 0.5              # доля модели в оценке, остальное — рынок
 PRIOR_GOALS, PRIOR_W = 2.6, 30
 KELLY_FRAC, MAX_STAKE = 0.25, 0.02
+
+# --- Настольный теннис ---
+TT_ON = True             # сканировать настольный теннис (те же данные Фонбета, без доп. трафика)
+TT_EV_MIN = 8            # value по теннису — от +8% (модель проще, порог выше)
+TT_ODDS = (1.30, 4.00)
+TT_MIN_POINTS = 18       # не считать value, пока в матче сыграно меньше очков
+TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель
+TT_RUN = 5               # СЕРИЯ: столько очков подряд
+TT_RISKY = ["лига про", "setka", "tt cup", "win cup", "tt elite", "pro league", "кубок"]
 # =========================================================
 
 DIR = os.path.dirname(os.path.abspath(__file__))
@@ -532,6 +541,244 @@ def value_bets(m, st):
     return res
 
 
+# ---------------------- настольный теннис ----------------------
+def tt_set_prob(a, b, p):
+    """Вероятность выиграть сет (до 11, разница 2) из счёта a:b при вероятности очка p."""
+    q = 1 - p
+    deuce = p * p / (p * p + q * q)
+    memo = {}
+
+    def f(x, y):
+        if x >= 11 and x - y >= 2:
+            return 1.0
+        if y >= 11 and y - x >= 2:
+            return 0.0
+        if x >= 10 and y >= 10:
+            if x == y:
+                return deuce
+            return p + q * deuce if x > y else p * deuce
+        if (x, y) not in memo:
+            memo[(x, y)] = p * f(x + 1, y) + q * f(x, y + 1)
+        return memo[(x, y)]
+    return f(a, b)
+
+
+def tt_match_prob(sa, sb, cur_set_p, set_p, need=3):
+    """Вероятность выиграть матч (до need сетов): текущий сет с вероятностью cur_set_p, дальше set_p."""
+    memo = {}
+
+    def g(x, y):
+        if x >= need:
+            return 1.0
+        if y >= need:
+            return 0.0
+        if (x, y) not in memo:
+            memo[(x, y)] = set_p * g(x + 1, y) + (1 - set_p) * g(x, y + 1)
+        return memo[(x, y)]
+    return cur_set_p * g(sa + 1, sb) + (1 - cur_set_p) * g(sa, sb + 1)
+
+
+SET_RE = re.compile(r"(\d+)-(\d+)")
+
+
+def tt_parse(e, misc, kids, line):
+    """-> dict матча: сеты, очки законченных сетов, текущий сет, кэфы матча/сетов."""
+    comment = str(misc.get("comment", ""))
+    inside = re.findall(r"\(([^)]*)\)", comment)
+    pairs = [(int(a), int(b)) for a, b in SET_RE.findall(inside[0])] if inside else []
+    done = [(a, b) for a, b in pairs if max(a, b) >= 11 and abs(a - b) >= 2]
+    s1, s2 = int(misc.get("score1") or 0), int(misc.get("score2") or 0)
+    cur_no = s1 + s2 + 1
+    cur = (0, 0)
+    sets_odds = {}
+    for k in kids:
+        mm = re.match(r"(\d+)", str(k.get("name", "")))
+        if not mm or "сет" not in str(k.get("name", "")).lower():
+            continue
+        no = int(mm.group(1))
+        fs = line.factors.get(k["id"], {})
+        p1, p2 = (fs.get(921) or {}).get("v"), (fs.get(923) or {}).get("v")
+        if p1 and p2:
+            sets_odds[no] = (p1, p2)
+        if no == cur_no:
+            km = line.miscs.get(k["id"]) or {}
+            cur = (int(km.get("score1") or 0), int(km.get("score2") or 0))
+    if cur == (0, 0) and len(pairs) > len(done):      # текущий сет может быть последним в comment
+        cur = pairs[-1]
+    fs = line.factors.get(e["id"], {})
+    return {"id": e["id"], "t1": e.get("team1", "?"), "t2": e.get("team2", "?"), "s1": s1, "s2": s2,
+            "done": done, "cur_no": cur_no, "cur": cur, "fin": bool(misc.get("fin")),
+            "started": bool(done or any(cur) or s1 or s2)
+                       or (misc.get("st1") != "notStarted" and "не начался" not in comment.lower()),
+            "p1": (fs.get(921) or {}).get("v"), "p2": (fs.get(923) or {}).get("v"), "sets_odds": sets_odds}
+
+
+class TTScanner:
+    def __init__(self, db, tg):
+        self.db, self.tg = db, tg
+        self.last, self.cool, self.runs, self.open = {}, {}, {}, {}
+
+    def segments(self, line):
+        roots = {i for i, s_ in line.sports.items() if "настольный теннис" in str(s_.get("name", "")).lower()}
+        return {i: str(s_.get("name", "")) for i, s_ in line.sports.items() if s_.get("parentId") in roots}
+
+    def send(self, t, kind, text, key):
+        if time.time() - self.cool.get(key, 0) < COOLDOWN:
+            return False
+        self.cool[key] = time.time()
+        head = f"{t['t1']} – {t['t2']}  сеты {t['s1']}:{t['s2']}, {t['cur_no']}-й сет {t['cur'][0]}:{t['cur'][1]}"
+        risky = " ⚠️ лига с риском договорных" if t["risky"] else ""
+        print(f"\a{C['m']}{C['B']}[🏓 {kind}]{C['x']} {head}\n      {t['league']}{risky}\n      {C['m']}{text}{C['x']}")
+        self.tg.send(f"🏓 {kind}\n{head}\n{t['league']}{risky}\n{text}")
+        self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
+                        (time.time(), t["id"], "ТТ " + kind, "", t["cur_no"], t["s1"], t["s2"], text))
+        return True
+
+    def process(self, line):
+        segs = self.segments(line)
+        if not segs:
+            return
+        kids = {}
+        for k in line.events.values():
+            if k.get("parentId"):
+                kids.setdefault(k["parentId"], []).append(k)
+        seen = set()
+        for e in line.events.values():
+            if e.get("parentId") or e.get("sportId") not in segs or str(e.get("place", "")).lower() != "live":
+                continue
+            misc = line.miscs.get(e["id"])
+            if not misc:
+                continue
+            t = tt_parse(e, misc, kids.get(e["id"], []), line)
+            t["league"] = segs[e["sportId"]]
+            t["risky"] = any(w in t["league"].lower() for w in TT_RISKY)
+            seen.add(t["id"])
+            prev = self.last.get(t["id"])
+            if prev and prev.get("p1_open"):
+                t["p1_open"], t["p2_open"] = prev["p1_open"], prev["p2_open"]
+            elif t["p1"] and t["p2"] and (not t["started"] or not (t["done"] or any(t["cur"]))):
+                t["p1_open"], t["p2_open"] = t["p1"], t["p2"]      # кэфы до первого очка
+            self.last[t["id"]] = t
+            if prev:
+                self.settle_sets(t, prev)
+            if not t["started"] or t["fin"]:
+                continue
+            self.signals(t, prev)
+            self.value(t)
+        for mid in [k for k in self.last if k not in seen]:
+            self.settle_match(self.last.pop(mid))
+        self.db.commit()
+
+    def signals(self, t, prev):
+        r = self.runs.setdefault(t["id"], [0, 0])
+        if not prev or prev["cur_no"] != t["cur_no"]:
+            r[:] = [0, 0]                       # новый сет — серия с нуля
+        else:
+            da, db_ = t["cur"][0] - prev["cur"][0], t["cur"][1] - prev["cur"][1]
+            if da > 0 and db_ == 0:
+                r[:] = [r[0] + da, 0]
+            elif db_ > 0 and da == 0:
+                r[:] = [0, r[1] + db_]
+            elif da or db_:
+                r[:] = [0, 0]
+            for i, name in ((0, t["t1"]), (1, t["t2"])):
+                if r[i] >= TT_RUN:
+                    self.send(t, "СЕРИЯ", f"{name}: {r[i]} очков подряд", (t["id"], "run", i, t["cur_no"]))
+        # КАМБЭК: проиграл прошлый сет, но ведёт в текущем на 4+ очка
+        if t["done"]:
+            la, lb = t["done"][-1]
+            a, b = t["cur"]
+            if la < lb and a - b >= 4:
+                self.send(t, "КАМБЭК", f"{t['t1']} проиграл сет {la}:{lb}, а сейчас ведёт {a}:{b}",
+                          (t["id"], "cb", t["cur_no"]))
+            if lb < la and b - a >= 4:
+                self.send(t, "КАМБЭК", f"{t['t2']} проиграл сет {lb}:{la}, а сейчас ведёт {b}:{a}",
+                          (t["id"], "cb", t["cur_no"]))
+
+    def market_p(self, t):
+        """Вероятность очка, при которой модель даёт тот же шанс на матч, что и рынок до начала (бисекция)."""
+        o1, o2 = t.get("p1_open"), t.get("p2_open")
+        if not (o1 and o2):
+            return 0.5
+        target = (1 / o1) / (1 / o1 + 1 / o2)
+        lo, hi = 0.30, 0.70
+        for _ in range(30):
+            mid = (lo + hi) / 2
+            if tt_match_prob(0, 0, tt_set_prob(0, 0, mid), tt_set_prob(0, 0, mid)) < target:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2
+
+    def model(self, t):
+        pa = sum(a for a, b in t["done"]) + t["cur"][0]
+        pb = sum(b for a, b in t["done"]) + t["cur"][1]
+        if pa + pb < TT_MIN_POINTS:
+            return None
+        p0 = self.market_p(t)          # стартовая сила игрока — по кэфам до начала матча
+        p = (TT_PRIOR * p0 + pa) / (TT_PRIOR + pa + pb)
+        cur = tt_set_prob(*t["cur"], p)
+        fresh = tt_set_prob(0, 0, p)
+        return {"p": p, "p0": p0, "cur": cur, "next": fresh, "match": tt_match_prob(t["s1"], t["s2"], cur, fresh)}
+
+    def value(self, t):
+        mdl = self.model(t)
+        if not mdl:
+            return
+        cands = []
+        if t["p1"] and t["p2"]:
+            cands.append(("ТТ Матч", "", t["p1"], t["p2"], mdl["match"]))
+        if t["cur_no"] in t["sets_odds"] and max(t["cur"]) <= 8:     # в концовке сета кэфы скачут — не лезем
+            cands.append((f"ТТ Сет{t['cur_no']}", str(t["cur_no"]), *t["sets_odds"][t["cur_no"]], mdl["cur"]))
+        nxt = t["cur_no"] + 1
+        if nxt in t["sets_odds"] and max(t["s1"], t["s2"]) < 2:
+            cands.append((f"ТТ Сет{nxt}", str(nxt), *t["sets_odds"][nxt], mdl["next"]))
+        if not t.get("p1_open"):
+            return      # не видели кэфы до начала матча — не с чем сравнивать силу игроков
+        for market, setno, o1, o2, pm in cands:
+            mk1 = (1 / o1) / (1 / o1 + 1 / o2)
+            for sel, odd, pmod, pmkt, name in (("П1", o1, pm, mk1, t["t1"]), ("П2", o2, 1 - pm, 1 - mk1, t["t2"])):
+                p = BLEND * pmod + (1 - BLEND) * pmkt
+                ev = (p * odd - 1) * 100
+                if ev < TT_EV_MIN or not (TT_ODDS[0] <= odd <= TT_ODDS[1]):
+                    continue
+                stake = round(BANK * min(MAX_STAKE, max(0.0, (p * odd - 1) / (odd - 1) * KELLY_FRAC)))
+                if t["risky"]:
+                    stake = round(stake / 2)
+                cur = self.db.execute("INSERT OR IGNORE INTO bets VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                      (time.time(), t["id"], f"🏓 {t['t1']} - {t['t2']}", market, sel, setno,
+                                       odd, round(p, 4), round(ev, 1), stake, t["cur_no"], t["s1"], t["s2"],
+                                       odd, None, None, None, None))
+                if cur.rowcount:
+                    what = "матч" if market == "ТТ Матч" else f"{setno}-й сет"
+                    self.send(t, "VALUE", f"{name} выиграет {what} @ {odd}\n"
+                              f"вероятность {p * 100:.0f}% (модель {pmod * 100:.0f}%, рынок {pmkt * 100:.0f}%); "
+                              f"очко: {mdl['p'] * 100:.0f}% (по рынку до матча {mdl['p0'] * 100:.0f}%)\n"
+                              f"EV +{ev:.0f}% · ставка {stake} · брать от {round((1 + TT_EV_MIN / 100) / p, 2)}",
+                              (t["id"], market, sel))
+
+    def _settle(self, t, market, winner1):
+        rows = self.db.execute("SELECT rowid, sel, odd, stake FROM bets WHERE id=? AND market=? AND result IS NULL",
+                               (t["id"], market)).fetchall()
+        for rowid, sel, odd, stake in rows:
+            win = (sel == "П1") == winner1
+            pnl = stake * (odd - 1) if win else -stake
+            self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
+                            (t["s1"], t["s2"], "WIN" if win else "LOSE", round(pnl, 2), rowid))
+            self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({market}): {pnl:+.0f}")
+
+    def settle_sets(self, t, prev):
+        for i, (a, b) in enumerate(t["done"], start=1):
+            if i > len(prev["done"]):
+                self._settle(t, f"ТТ Сет{i}", a > b)
+        if t["fin"] and not prev["fin"]:
+            self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
+
+    def settle_match(self, t):
+        if t["s1"] != t["s2"] and max(t["s1"], t["s2"]) >= 3:
+            self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
+
+
 # ---------------------- сигналы ----------------------
 class Scanner:
     def __init__(self, db, tg, hl=None):
@@ -737,6 +984,7 @@ def run():
     tg = Telegram(cfg)
     hl = Highlightly(cfg) if cfg.get("hl_key") else None
     feed, line, sc = Feed(), Line(), Scanner(db, tg, hl)
+    tt = TTScanner(db, tg) if TT_ON else None
     if hl:
         print(f"Highlightly подключён, осталось запросов сегодня: {hl.left()}")
     print(f"{C['B']}Сканер Фонбета запущен. Обновление каждые {INTERVAL} с. Ctrl+C — выход.{C['x']}")
@@ -749,10 +997,16 @@ def run():
             line.apply(d, full)
             matches = line.matches()
             sc.process(matches)
+            if tt:
+                try:
+                    tt.process(line)
+                except Exception as e:
+                    print(f"{C['y']}Теннис: сбой {e!r}{C['x']}")
             fails = 0
             if time.time() - last_status > 60:
                 last_status = time.time()
-                print(f"— {datetime.now():%H:%M:%S} live-футбол: {len(matches)} матчей, "
+                ntt = sum(1 for t in tt.last.values() if t["started"] and not t["fin"]) if tt else 0
+                print(f"— {datetime.now():%H:%M:%S} live-футбол: {len(matches)}, настольный теннис: {ntt}, "
                       f"трафик: {feed.data_kb / 1024:.1f} МБ")
         except KeyboardInterrupt:
             raise
