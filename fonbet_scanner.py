@@ -2353,9 +2353,9 @@ class TTScanner:
             cands = []
             for k, (pl, w, _) in fut:
                 so = t["sets_odds"].get(k)
-                w = self.learn.calib("set", w)
+                w0, w = w, self.learn.calib("set", w)
                 cands.append((f"{k}-й сет — {t['t1'] if w >= 0.5 else t['t2']}", max(w, 1 - w), 2,
-                              ("set", k, 1 if w >= 0.5 else 2), (so[0] if w >= 0.5 else so[1]) if so else None))
+                              ("set", k, 1 if w >= 0.5 else 2), (so[0] if w >= 0.5 else so[1]) if so else None, w0))
             if pr.get("total"):
                 T = pr["total"]
                 side = "ТБ" if T["over"] >= 0.5 else "ТМ"
@@ -2368,7 +2368,7 @@ class TTScanner:
                     pass
             pmc = self.learn.calib("match", pr["match"])
             cands.append((f"матч — {t['t1'] if pr['match'] >= 0.5 else t['t2']}", max(pmc, 1 - pmc), 2,
-                          ("match", 1 if pr["match"] >= 0.5 else 2), t["p1"] if pr["match"] >= 0.5 else t["p2"]))
+                          ("match", 1 if pr["match"] >= 0.5 else 2), t["p1"] if pr["match"] >= 0.5 else t["p2"], pr["match"]))
             dec = decide(cands, t["risky"])
             if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""), top=dec_head(dec)) \
                     and TT_TG_KINDS is not None and "ПРОГНОЗ" in TT_TG_KINDS and FORECASTS != "off":
@@ -2787,6 +2787,7 @@ DEC_ICON = {"БРАТЬ": "🟢 БРАТЬ", "ОСТОРОЖНО": "🟡 ОСТ�
 DEC_EV_TAKE = 3.0        # 🟢 БРАТЬ — только если кэф даёт хотя бы +3% к справедливому
 LVL_RANK = {"БРАТЬ": 2, "ОСТОРОЖНО": 1, "ПРОПУСК": 0}
 DEC_RULE = "p"           # какое правило в заголовке: "ev" (по выгоде кэфа) или "p" (только по вероятности)
+DEC_P_EV_FLOOR = -8.0    # даже по правилу «по вероятности»: кэф хуже справедливого на 8%+ — это пропуск
 DEC_RULE_MIN = 60        # переключаться не раньше, чем у обоих правил наберётся столько сыгравших ставок
 DEC_RULE_NAME = {"ev": "по выгоде кэфа", "p": "по вероятности"}
 
@@ -2798,9 +2799,12 @@ def _dec_one(cands, risky, rule):
             continue
         label, p, n, key = c[:4]
         odd = c[4] if len(c) > 4 else None
+        raw = c[5] if len(c) > 5 else None
         ev = (p * odd - 1) * 100 if odd else None
         why = ""
         lvl = "БРАТЬ" if p >= DEC_TAKE[n] else "ОСТОРОЖНО" if p >= DEC_CARE[n] else "ПРОПУСК"
+        if rule == "p" and ev is not None and ev <= DEC_P_EV_FLOOR and lvl != "ПРОПУСК":
+            lvl, why = "ПРОПУСК", f"кэф {odd} сильно ниже справедливого {1 / p:.2f} (EV {ev:+.0f}%)"
         if rule == "ev":
             if ev is None and lvl == "БРАТЬ":
                 lvl, why = "ОСТОРОЖНО", "кэфа на это нет — выгоду не проверить"
@@ -2811,7 +2815,7 @@ def _dec_one(cands, risky, rule):
         if risky and lvl == "БРАТЬ":
             lvl, why = "ОСТОРОЖНО", "лига с риском договорных"
         d = {"lvl": lvl, "label": label, "p": p, "key": key, "risky": risky, "odd": odd, "ev": ev, "why": why,
-             "rule": rule}
+             "rule": rule, "raw": raw}
         if rule == "ev":
             score = (LVL_RANK[lvl], ev if ev is not None else -1, p - DEC_TAKE[n])
         else:
@@ -2900,7 +2904,7 @@ def streak_lines(db):
 
 PICK_BUF = []            # прогнозы, присланные боту для сравнения: (время, разбор)
 PICK_TTL = 300           # сравниваются все, что пришли за последние 5 минут
-_DEC_RE = re.compile(r"^(🟢 БРАТЬ|🟡 ОСТОРОЖНО): (.+?)(?: @ ([\d.]+))? \((\d+)%(?:, EV [^)]*)?\)")
+_DEC_RE = re.compile(r"^(🟢 БРАТЬ|🟡 ОСТОРОЖНО): (.+?)(?: @ ([\d.]+))? \((\d+)%[^)]*\)")
 _SKIP_RE = re.compile(r"^⚪ ПРОПУСК — .*?\(лучшее: (.+?) (\d+)%(?: @ ([\d.]+))?\)")
 _SPORT_ICON = {"🏓": "tt", "⚽": "fb", "🏒": "hockey", "🎾": "tennis"}
 
@@ -3055,6 +3059,9 @@ def dec_head(d):
         return ""
     odd = f" @ {d['odd']}" if d.get("odd") else ""
     ev = f", EV {d['ev']:+.0f}%" if d.get("ev") is not None else ""
+    raw = d.get("raw")
+    if raw is not None and abs(max(raw, 1 - raw) - d["p"]) >= 0.02:
+        ev += f"; без поправки на точность {pct(max(raw, 1 - raw))}"
     if d["lvl"] == "ПРОПУСК":
         return (f"⚪ ПРОПУСК — {d.get('why') or 'явного перевеса нет'} (лучшее: {d['label']} {pct(d['p'])}{odd})")
     return f"{DEC_ICON[d['lvl']]}: {d['label']}{odd} ({pct(d['p'])}{ev})" + (f" · {d['why']}" if d.get("why") else "")
