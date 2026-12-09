@@ -2803,7 +2803,7 @@ def _dec_one(cands, risky, rule):
         ev = (p * odd - 1) * 100 if odd else None
         why = ""
         lvl = "БРАТЬ" if p >= DEC_TAKE[n] else "ОСТОРОЖНО" if p >= DEC_CARE[n] else "ПРОПУСК"
-        if rule == "p" and ev is not None and ev <= DEC_P_EV_FLOOR and lvl != "ПРОПУСК":
+        if rule == "p" and ev is not None and round(ev) <= DEC_P_EV_FLOOR and lvl != "ПРОПУСК":
             lvl, why = "ПРОПУСК", f"кэф {odd} сильно ниже справедливого {1 / p:.2f} (EV {ev:+.0f}%)"
         if rule == "ev":
             if ev is None and lvl == "БРАТЬ":
@@ -3106,7 +3106,8 @@ def dec_report(db, tr, facts, title="Решение"):
             keep.append(d)
             continue
         res = "➖ не сыграло" if ok is None else ("✅ зашло" if ok else "❌ не зашло")
-        out.append(f"{title}: {DEC_ICON[d['lvl']]}: {d['label']} ({pct(d['p'])}) → {res}")
+        odd = f" @ {d['odd']}" if d.get("odd") else ""
+        out.append(f"{title}: {DEC_ICON[d['lvl']]}: {d['label']}{odd} ({pct(d['p'])}) → {res}")
         if ok is not None:
             src_stat(db, "Решение " + d["lvl"], ok)
             dec_roi_add(db, d.get("rule", "ev"), d, ok)
