@@ -2725,6 +2725,12 @@ class TTScanner:
                     + "".join("\n• " + w for w in (pr.get("why") or [])))
             cands = []
             plmap = {}
+            if pr.get("set") is not None and t.get("started"):
+                k, w = t["cur_no"], pr["set"]                 # сет, который идёт сейчас: чья победа
+                so = t["sets_odds"].get(k)
+                f1 = w >= 0.5
+                cands.append((f"{k}-й сет (идёт) — {t['t1'] if f1 else t['t2']}", max(w, 1 - w), 2,
+                              ("set", k, 1 if f1 else 2, "live"), (so[0] if f1 else so[1]) if so else None))
             for k, (pl, w, _) in fut:
                 if k <= t["cur_no"]:
                     continue
@@ -2765,7 +2771,9 @@ class TTScanner:
                     if d["key"][0] == "set":
                         k, sd = d["key"][1], d["key"][2]
                         nm = t["t1"] if sd == 1 else t["t2"]
-                        rows.append(f"{'🐶 андердог · ' if isdog else ''}{k}-й сет: {nm} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}"
+                        live = len(d["key"]) > 3 and d["key"][3] == "live"
+                        rows.append(f"{'🐶 андердог · ' if isdog else ''}{'▶️ ' if live else ''}{k}-й сет: {nm} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}"
+                                    + (f" · идёт сейчас {t['cur'][0]}:{t['cur'][1]}" if live else "")
                                     + (f" · если сет будет ({pct(plmap[k])})" if k > t["cur_no"] + 1 and k in plmap else ""))
                         if False:
                             so = t["sets_odds"].get(k)
@@ -2810,7 +2818,7 @@ class TTScanner:
                 setd = sorted([d for d in decs if d["key"][0] == "set"], key=lambda d: d["key"][1])
                 if setd:
                     rows.insert(0, "👉 По сетам: " + " · ".join(
-                        f"{d['key'][1]}-й — {(t['t1'] if d['key'][2] == 1 else t['t2']).split()[0]} {pct(d['p'])} {DEC_ICON[d['lvl']][:1]}"
+                        f"{d['key'][1]}-й{' (идёт)' if len(d['key']) > 3 else ''} — {(t['t1'] if d['key'][2] == 1 else t['t2']).split()[0]} {pct(d['p'])} {DEC_ICON[d['lvl']][:1]}"
                         for d in setd))
                     # вероятный ход матча: текущие сеты + выбор по каждому следующему, пока кто-то не наберёт нужное
                     path, a1, a2, need = [("П1" if x > y else "П2") for x, y in t["done"]], t["s1"], t["s2"], t.get("need", 3)
@@ -2823,7 +2831,7 @@ class TTScanner:
                         fut_path.append("П1" if w1 else "П2")
                     if fut_path:
                         rows.insert(1, f"🪜 Вероятный ход: {' '.join(path)}{' · ' if path else ''}[{' '.join(fut_path)}] → {a1}:{a2}")
-                near = [d for d in decs if d["key"][0] != "set" or d["key"][1] == t["cur_no"] + 1]
+                near = [d for d in decs if d["key"][0] != "set" or d["key"][1] in (t["cur_no"], t["cur_no"] + 1)]
                 best = act0[0] if act0 else (max(near or decs, key=lambda d: d["p"]) if decs else None)
                 if best and not act0:
                     rows.insert(0, "👉 СТАВКА (⚫ риск): " + best["label"].replace("тотал очков ", "Тотал ")
@@ -3384,7 +3392,12 @@ def tot2(label, line, pover, o_over, o_under, raw=None):
 DEC_ODD_MIN_SET = 1.30    # победа в сете — кэф от 1.30
 
 
+DEC_ODD_MIN_LIVE = 1.50   # сет, который идёт сейчас, — кэф от 1.50
+
+
 def odd_min(key=None, label=""):
+    if key and key[0] == "set" and len(key) > 3 and key[3] == "live":
+        return DEC_ODD_MIN_LIVE
     return DEC_ODD_MIN_SET if (key and key[0] == "set") or (label and mkt_type(label) == "сет") else DEC_ODD_MIN
 
 
@@ -3746,7 +3759,7 @@ PICK_TTL = 300           # сравниваются все, что пришли 
 _DEC_RE = re.compile(r"^(🟢 БРАТЬ|🟡 ОСТОРОЖНО): (.+?)(?: @ ([\d.]+))? \((\d+)%[^)]*\)")
 _SKIP_RE = re.compile(r"^(?:⚪ ПРОПУСК|⚫ РИСК) — .*?\(лучшее: (.+?) (\d+)%(?: @ ([\d.]+))?\)")
 _SPORT_ICON = {"🏓": "tt", "⚽": "fb", "🏒": "hockey", "🎾": "tennis"}
-_SHORT_RE = re.compile(r"^(?:💰 |🐶 андердог · |↔️ против рынка · )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))?(?: · брать от [\d.]+(?: до [\d.]+)?)? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|🟡 50/50|⚪ ПРОПУСК|⚫ РИСК)")
+_SHORT_RE = re.compile(r"^(?:💰 |🐶 андердог · |↔️ против рынка · )?(?:▶️ )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))?(?: · брать от [\d.]+(?: до [\d.]+)?)? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|🟡 50/50|⚪ ПРОПУСК|⚫ РИСК)")
 
 
 def pick_parse(text):
