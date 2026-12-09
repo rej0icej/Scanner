@@ -42,6 +42,9 @@ COOLDOWN = 600           # тот же сигнал по матчу не чащ�
 
 # --- Highlightly (статистика) ---
 HL_DAILY = 90            # не больше N запросов в день (бесплатно 100)
+AS_DAILY = 95            # API-Football / API-Hockey: не больше N запросов в день на каждый (бесплатно 100)
+AS_BASE = {"football": "https://v3.football.api-sports.io", "hockey": "https://v1.hockey.api-sports.io"}
+DOSSIER_LEAD = 45 * 60   # собирать досье матча за 45 мин до начала (в фоне, не мешая сканеру)
 HL_STATS_GAP = 600       # статистику одного матча — не чаще раза в 10 мин (у них обновление раз в 5)
 HL_SCAN_EVERY = 900      # раз в 15 мин сам смотрит самый интересный матч (если хватает лимита)
 
@@ -752,6 +755,219 @@ def iso_ts(s):
 HL_STAT_NAMES = {"expected goals": "xg", "shots on target": "sot", "total shots": "shots", "shots": "shots",
                  "shots total": "shots", "corners": "corners", "corner kicks": "corners",
                  "big chances created": "bigch", "big chances": "bigch"}
+
+
+def as_get(sport, path, key, params=None):
+    url = AS_BASE[sport] + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    req = urllib.request.Request(url, headers={"x-apisports-key": key, "User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def pct_num(v):
+    try:
+        return float(str(v).strip("% ")) / 100
+    except (TypeError, ValueError):
+        return None
+
+
+class Dossier:
+    """Досье матча из API-Football / API-Hockey: форма, очные встречи, травмы, мнение аналитиков.
+    Собирается в фоне за ~45 мин до начала, хранится в файле (перезапуск не тратит лимит)."""
+
+    def __init__(self, cfg):
+        self.cfg, self.key = cfg, cfg.get("as_key")
+        self.lock, self.q, self.busy, self.days, self.err = threading.Lock(), queue.Queue(), set(), {}, {}
+        self.path = os.path.join(DIR, "dossier_cache.json")
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                raw = json.load(f)
+            self.data = {tuple(k.split("|", 1)): v for k, v in raw.items() if time.time() - v.get("ts", 0) < 2 * 86400}
+        except (OSError, ValueError):
+            self.data = {}
+        threading.Thread(target=self.worker, daemon=True).start()
+
+    def left(self, sport):
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self.lock:
+            u = self.cfg.setdefault("as_used", {}).setdefault(sport, {"date": today, "n": 0})
+            if u.get("date") != today:
+                u.update(date=today, n=0)
+            return AS_DAILY - u["n"] if self.key else 0
+
+    def call(self, sport, path, **params):
+        if self.left(sport) <= 0:
+            self.err[sport] = "лимит запросов на сегодня исчерпан"
+            return None
+        with self.lock:
+            self.cfg["as_used"][sport]["n"] += 1
+            save_cfg(self.cfg)
+        try:
+            d = as_get(sport, path, self.key, params)
+        except Exception as e:
+            self.err[sport] = f"{path}: {e}"[:120]
+            return None
+        er = d.get("errors")
+        if er:
+            self.err[sport] = f"{path}: {er}"[:160]
+            return None
+        self.err.pop(sport, None)
+        return d.get("response")
+
+    def want(self, m, sport):
+        k = (sport, str(m["id"]))
+        if not self.key or not m.get("start") or k in self.data or k in self.busy:
+            return
+        self.busy.add(k)
+        self.q.put((sport, dict(m)))
+
+    def get(self, sport, mid):
+        d = self.data.get((sport, str(mid)))
+        return d if d and d.get("text") else None
+
+    def worker(self):
+        while True:
+            sport, m = self.q.get()
+            k = (sport, str(m["id"]))
+            try:
+                res = self.build(sport, m)
+            except Exception as e:
+                res, self.err[sport] = None, f"досье: {e!r}"[:120]
+            if res is not None:
+                res["ts"] = time.time()
+                self.data[k] = res
+                try:
+                    with open(self.path, "w", encoding="utf-8") as f:
+                        json.dump({"|".join(kk): v for kk, v in self.data.items()}, f, ensure_ascii=False)
+                except OSError:
+                    pass
+            self.busy.discard(k)
+
+    def day(self, sport, date):
+        if (sport, date) in self.days:
+            return self.days[(sport, date)]
+        path = os.path.join(DIR, f"as_{sport}_{date}.json")
+        try:
+            if time.time() - os.path.getmtime(path) < 6 * 3600:
+                with open(path, encoding="utf-8") as f:
+                    self.days[(sport, date)] = json.load(f)
+                    return self.days[(sport, date)]
+        except OSError:
+            pass
+        r = self.call(sport, "/fixtures" if sport == "football" else "/games", date=date)
+        if r is None:
+            return []
+        items = []
+        for x in r:
+            fx = x.get("fixture") or x
+            ts = fx.get("timestamp")
+            items.append({"id": fx.get("id"), "ts": ts, "h": x["teams"]["home"]["name"], "a": x["teams"]["away"]["name"],
+                          "hid": x["teams"]["home"]["id"], "aid": x["teams"]["away"]["id"]})
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False)
+        self.days[(sport, date)] = items
+        return items
+
+    def find(self, sport, m):
+        date = datetime.fromtimestamp(m["start"], timezone.utc).strftime("%Y-%m-%d")
+        best, second = (0.0, None), 0.0
+        for it in self.day(sport, date):
+            if not it["ts"] or abs(it["ts"] - m["start"]) > 1800:
+                continue
+            sc = (self.sim(m["t1"], it["h"]) + self.sim(m["t2"], it["a"])) / 2
+            if sc > best[0]:
+                best, second = (sc, it), best[0]
+            elif sc > second:
+                second = sc
+        return best[1] if best[0] >= 0.5 and best[0] - second >= 0.08 else None
+
+    @staticmethod
+    def sim(a, b):
+        """Как name_sim, но «СКА» = «SKA St. Petersburg»: все слова короткого названия есть в длинном."""
+        base = name_sim(a, b)
+        (na, wa, _), (nb, wb, _) = norm_name(a), norm_name(b)
+        if wa != wb or not na or not nb:
+            return base
+        xa, xb = na.split(), nb.split()
+        short, long_ = (xa, xb) if len(xa) <= len(xb) else (xb, xa)
+        if all(w in long_ for w in short):
+            return max(base, 0.85)
+        return base
+
+    @staticmethod
+    def h2h_line(games, hid, t1, t2, unit):
+        w = d = l = goals = n = 0
+        for hg, ag, home_id in games[:10]:
+            if hg is None or ag is None:
+                continue
+            ours, theirs = (hg, ag) if home_id == hid else (ag, hg)
+            w, d, l = w + (ours > theirs), d + (ours == theirs), l + (ours < theirs)
+            goals += hg + ag
+            n += 1
+        if not n:
+            return None
+        return f"Очные (посл. {n}): {t1} {w} · ничьих {d} · {t2} {l}; в среднем {goals / n:.1f} {unit} за игру"
+
+    def build(self, sport, m):
+        it = self.find(sport, m)
+        if not it:
+            return {"text": None, "miss": True}
+        t1, t2 = m["t1"], m["t2"]
+        lines, pick = [], None
+        if sport == "football":
+            pr = self.call("football", "/predictions", fixture=it["id"])
+            if pr:
+                p = pr[0]
+                th, ta = (p.get("teams") or {}).get("home") or {}, (p.get("teams") or {}).get("away") or {}
+                fh, fa = (th.get("last_5") or {}).get("form"), (ta.get("last_5") or {}).get("form")
+                sh, sa = (th.get("league") or {}).get("form") or "", (ta.get("league") or {}).get("form") or ""
+                if fh or sa:
+                    lines.append(f"Форма (посл. 5): {t1} {fh or '-'} ({sh[-5:] or '-'}) · {t2} {fa or '-'} ({sa[-5:] or '-'})")
+                gh, ga = (th.get("last_5") or {}).get("goals") or {}, (ta.get("last_5") or {}).get("goals") or {}
+                try:
+                    lines.append(f"Голы за 5 игр (забито/пропущено в среднем): {t1} {gh['for']['average']}/{gh['against']['average']}"
+                                 f" · {t2} {ga['for']['average']}/{ga['against']['average']}")
+                except (KeyError, TypeError):
+                    pass
+                raw = sorted((g for g in (p.get("h2h") or [])
+                              if ((g.get("fixture") or {}).get("status") or {}).get("short") in ("FT", "AET", "PEN")),
+                             key=lambda g: -((g.get("fixture") or {}).get("timestamp") or 0))
+                games = [((g.get("goals") or {}).get("home"), (g.get("goals") or {}).get("away"),
+                          g["teams"]["home"]["id"]) for g in raw]
+                hl = self.h2h_line(games, it["hid"], t1, t2, "гола")
+                if hl:
+                    lines.append(hl)
+                pp = (p.get("predictions") or {})
+                per = pp.get("percent") or {}
+                ph, pd, pa = pct_num(per.get("home")), pct_num(per.get("draw")), pct_num(per.get("away"))
+                if ph is not None and pa is not None:
+                    pick = (ph, pd or 0.0, pa)
+                adv = pp.get("advice")
+                if adv or pick:
+                    lines.append("Мнение API-Football: " + (adv or "")
+                                 + (f" ({t1} {pct(ph)} · ничья {pct(pd or 0)} · {t2} {pct(pa)})" if pick else ""))
+            inj = self.call("football", "/injuries", fixture=it["id"])
+            if inj is not None:
+                by = {}
+                for x in inj:
+                    by.setdefault(x["team"]["id"], []).append(f"{x['player']['name']} ({x['player'].get('reason') or x['player'].get('type') or '?'})")
+                parts = []
+                for tid, name in ((it["hid"], t1), (it["aid"], t2)):
+                    ps = by.get(tid) or []
+                    parts.append(f"{name}: " + (", ".join(ps[:5]) + (f" и ещё {len(ps) - 5}" if len(ps) > 5 else "") if ps else "нет"))
+                lines.append("Травмы и дисквалификации — " + "; ".join(parts))
+        else:
+            r = self.call("hockey", "/games/h2h", h2h=f"{it['hid']}-{it['aid']}")
+            if r:
+                fin = [g for g in r if (g.get("status") or {}).get("short") in ("FT", "AOT", "AP")]
+                fin.sort(key=lambda g: -(g.get("timestamp") or 0))
+                games = [((g.get("scores") or {}).get("home"), (g.get("scores") or {}).get("away"),
+                          g["teams"]["home"]["id"]) for g in fin]
+                hl = self.h2h_line(games, it["hid"], t1, t2, "шайбы")
+                if hl:
+                    lines.append(hl)
+        src = "API-Football" if sport == "football" else "API-Hockey"
+        return {"text": f"📋 Досье ({src}):\n" + "\n".join(lines) if lines else None, "pick": pick}
 
 
 class Highlightly:
@@ -2411,6 +2627,13 @@ def tennis_scores(a, b, s, need):
     return sorted(out.items(), key=lambda kv: -kv[1])[:3]
 
 
+def src_stat(db, src, ok):
+    """Счёт «угадал / не угадал» по каждому внешнему источнику — видно, кому из них верить."""
+    db.execute("CREATE TABLE IF NOT EXISTS src_stat(src TEXT PRIMARY KEY, n INT, ok INT)")
+    db.execute("INSERT INTO src_stat VALUES(?,1,?) ON CONFLICT(src) DO UPDATE SET n=n+1, ok=ok+excluded.ok",
+               (src, int(ok)))
+
+
 def sets_summary(tr, word, t1, t2, score):
     """Строки итога матча по сетам/периодам: каждый прогноз — прошёл или нет, и какие сеты не понадобились."""
     out = []
@@ -2887,6 +3110,9 @@ class SportScanner:
                          f"ТБ {float(m['tline']):g} — {pct(over)}, ТМ — {pct(1 - over)}")
         title = f"Идёт {per}-й период — прогноз наперёд:" if minute % 20 > 0 or minute == 0 \
             else f"Перерыв, впереди {per}-й период — прогноз наперёд:"
+        dz = DOSSIER.get("hockey", mid) if DOSSIER else None
+        if dz and per == 1:
+            lines.append(dz["text"])
         self.send(m, "ПРОГНОЗ", title + "\n" + "\n".join(lines), (mid, "ahead", per))
         if FORECASTS == "off":
             return
@@ -2976,6 +3202,8 @@ class SportScanner:
                     m = self.parse(e, line.miscs.get(e["id"]) or {}, line, False, segs[e["sportId"]])
                     if self.sport == "hockey":
                         self.hk_set_anchor(m, True)
+                        if DOSSIER and 0 < st - now <= DOSSIER_LEAD:
+                            DOSSIER.want(m, "hockey")
                     p = (1 / m["p1"]) / (1 / m["p1"] + 1 / m["p2"]) if m["p1"] and m["p2"] else None
                     if pre_gate(self.__dict__.setdefault("pre_gate", {}), m["id"], stage, p):
                         self.fc(m, f"pre{stage}", f"За {stage} мин до начала (старт {datetime.fromtimestamp(st):%H:%M})")
@@ -3230,6 +3458,8 @@ class Scanner:
         now = time.time()
         gate = self.__dict__.setdefault("pre_gate", {})
         for m in upcoming:
+            if DOSSIER and 0 < (m.get("start") or 0) - now <= DOSSIER_LEAD:
+                DOSSIER.want(m, "football")
             stage = pre_stage((m.get("start") or 0) - now)
             if not (m["p1"] and m["tline"]) or not stage:
                 continue
@@ -3543,8 +3773,13 @@ class Scanner:
         emit(f"{C['c']}{C['B']}[⚽ ПРОГНОЗ] {minute}'{C['x']} {head}\n      {title}")
         if FORECASTS == "off":
             return
+        dz = DOSSIER.get("football", mid) if DOSSIER else None
+        if dz and stage == 1:
+            lines.append(dz["text"])
         self.tg.send(f"🔮 ⚽ ПРОГНОЗ · {minute}'\n{head}\n{m['league']}\n{title}\n" + "\n".join(lines), route="fb")
         tr = self.track.setdefault(mid, {})
+        if dz and dz.get("pick"):
+            tr["af"] = dz["pick"]
         if half:
             tr["half"] = half
         tr["match"] = om
@@ -3578,6 +3813,12 @@ class Scanner:
             side, pp = ("ТБ", over) if over >= 0.5 else ("ТМ", 1 - over)
             hit = (f1 + f2 > L) == (side == "ТБ")
             lines.append(f"{'✅' if hit else '❌'} Тотал: прогноз {side} {L:g} ({pct(pp)}) — забили {f1 + f2}")
+        if tr.get("af"):
+            i, nm = pick3(tr["af"], names)
+            act = res3(f1 - f2)
+            ok = act == i
+            lines.append(f"{'✅' if ok else '❌'} Мнение API-Football: {nm} {pct(tr['af'][i])} — {names[act]}")
+            src_stat(self.db, "API-Football", ok)
         self.tg.send("\n".join(lines), route="fb")
 
     def settle(self, m):
@@ -3737,6 +3978,8 @@ def run():
     tg = TGRouter(cfg)
     TG_REF[:] = [tg]
     hl = Highlightly(cfg) if cfg.get("hl_key") else None
+    global DOSSIER
+    DOSSIER = Dossier(cfg) if cfg.get("as_key") else None
     feed, line, sc = Feed(), Line(), Scanner(db, tg, hl)
     on = set(cfg.get("sports") or ("fb", "tt", "hockey", "tennis"))
     fb_on = "fb" in on
@@ -3746,6 +3989,8 @@ def run():
     OTHERS[:] = others
     if hl:
         print(f"Highlightly подключён, осталось запросов сегодня: {hl.left()}")
+    if DOSSIER:
+        print(f"Досье api-sports подключено: футбол — осталось {DOSSIER.left('football')}, хоккей — {DOSSIER.left('hockey')} запросов")
     print(f"{C['B']}Сканер Фонбета запущен. Обновление {'без перерыва' if INTERVAL == 0 else f'каждые {INTERVAL} с'}. Ctrl+C — выход.{C['x']}")
     tg.send("✅ Сканер запущен. Напишите мне «тт», «футбол» или имя игрока/команды — пришлю шансы.")
     tg.listen(lambda text: bot_answer(text, sc, tt))
@@ -3986,6 +4231,12 @@ def setup():
     k = input(f"Ключ Highlightly{' (уже задан)' if cfg.get('hl_key') else ''}: ").strip()
     if k:
         cfg["hl_key"] = k
+    k = input(f"Ключ API-Football / api-sports (досье: травмы, форма, очные){' (уже задан)' if cfg.get('as_key') else ''}"
+              f" («-» — убрать): ").strip()
+    if k == "-":
+        cfg.pop("as_key", None)
+    elif k:
+        cfg["as_key"] = k
     b = input(f"Ваш банк в рублях [{cfg.get('bank', BANK)}]: ").strip().replace(" ", "")
     if b:
         try:
@@ -3997,6 +4248,7 @@ def setup():
 
 
 HL_BASE = "https://soccer.highlightly.net"
+DOSSIER = None     # Dossier — создаётся в run(), если задан ключ api-sports
 
 
 def hl_get(path, key):
@@ -4266,6 +4518,39 @@ def tg_api_cmd():
         print("Сейчас:", tg_base(cfg)); print("Задать: python3 fonbet_scanner.py tgapi https://адрес   убрать: tgapi -")
 
 
+def api_check():
+    """Проверка ключа api-sports: доступ, тариф, видно ли сегодняшние матчи и досье."""
+    cfg = load_cfg()
+    key = cfg.get("as_key")
+    if not key:
+        print("Ключ api-sports не задан: python3 fonbet_scanner.py setup → «Ключ API-Football»")
+        return
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    for sport in ("football", "hockey"):
+        print(f"\n== {sport} ==")
+        try:
+            st = as_get(sport, "/status", key)
+            if st.get("errors"):
+                print(f"{C['r']}✗ {st['errors']}{C['x']}")
+                continue
+            r = st.get("response") or {}
+            sub, req = r.get("subscription") or {}, r.get("requests") or {}
+            print(f"✓ ключ работает · тариф {sub.get('plan')} до {str(sub.get('end'))[:10]} · запросов сегодня "
+                  f"{req.get('current')} из {req.get('limit_day')}")
+            d = as_get(sport, "/fixtures" if sport == "football" else "/games", key, {"date": today})
+            if d.get("errors"):
+                print(f"{C['r']}✗ матчи на сегодня недоступны: {d['errors']}{C['x']}")
+                continue
+            res = d.get("response") or []
+            print(f"✓ матчей на сегодня: {len(res)}")
+            if res and sport == "football":
+                fid = res[0]["fixture"]["id"]
+                p = as_get(sport, "/predictions", key, {"fixture": fid})
+                print("✓ досье (прогнозы/форма/очные) доступно" if p.get("response") else f"✗ досье: {p.get('errors') or 'пусто'}")
+        except Exception as e:
+            print(f"{C['r']}✗ {e}{C['x']}")
+
+
 def net_check():
     """Проверка сети сервера: Telegram по IPv4 и IPv6, Фонбет."""
     import socket, ssl
@@ -4301,6 +4586,6 @@ if __name__ == "__main__":
         C = {k: "" for k in C}
     try:
         {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "sets": sets_report, "tg": tg_check,
-         "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check}.get(cmd, run)()
+         "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check, "api": api_check}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
