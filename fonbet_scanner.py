@@ -1799,6 +1799,7 @@ def tt_prob_line(t):
             + "".join("\n• " + w for w in (pr.get("cbwhy") or [])))
 
 
+TT_SHORT = True          # настольный теннис: коротко — только «что выбрать» по следующему сету и тоталу
 TT_NEXT_ONLY = True      # настольный теннис: только СЛЕДУЮЩИЙ сет (подробно) и тотал — без дальних сетов и матча
 
 
@@ -2074,7 +2075,7 @@ class TTScanner:
         roots = {i for i, s_ in line.sports.items() if "настольный теннис" in str(s_.get("name", "")).lower()}
         return {i: str(s_.get("name", "")) for i, s_ in line.sports.items() if s_.get("parentId") in roots}
 
-    def send(self, t, kind, text, key, top=""):
+    def send(self, t, kind, text, key, top="", short=False):
         if time.time() - self.cool.get(key, 0) < COOLDOWN:
             return False
         self.cool[key] = time.time()
@@ -2097,8 +2098,11 @@ class TTScanner:
                 note = "" if hot or kind in ("ПРОГНОЗ", "ОБУЧЕНИЕ") else "\nℹ️ Для сведения, не совет на ставку"
                 if kind == "VALUE" and not top:
                     top = "🟡 ОСТОРОЖНО (лига с риском договорных)" if t["risky"] else "🟢 БРАТЬ"
-                self.tg.send((f"{top}\n" if top else "") + f"{'🔥 ВАЖНО · ' if hot else ''}🏓 {kind}\n{head}\n{t['league']}{risky}\n{text}"
-                             + (f"\n{pl}" if pl and kind not in ("ПРОГНОЗ", "ОБУЧЕНИЕ") else "") + note, route="tt")
+                if short:
+                    self.tg.send(text, route="tt")
+                else:
+                    self.tg.send((f"{top}\n" if top else "") + f"{'🔥 ВАЖНО · ' if hot else ''}🏓 {kind}\n{head}\n{t['league']}{risky}\n{text}"
+                                 + (f"\n{pl}" if pl and kind not in ("ПРОГНОЗ", "ОБУЧЕНИЕ") else "") + note, route="tt")
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (time.time(), t["id"], "ТТ " + kind, "", t["cur_no"], t["s1"], t["s2"], text))
         return True
@@ -2465,12 +2469,37 @@ class TTScanner:
                 cands.append((f"матч — {t['t1'] if pr['match'] >= 0.5 else t['t2']}", max(pmc, 1 - pmc), 2,
                               ("match", 1 if pr["match"] >= 0.5 else 2), t["p1"] if pr["match"] >= 0.5 else t["p2"],
                               pr["match"]))
-            dec = decide(dec_once(self.track.get(t["id"]), cands), t["risky"])
-            if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""), top=dec_head(dec)) \
+            cands = dec_once(self.track.get(t["id"]), cands)
+            dec = decide(cands, t["risky"])
+            short = False
+            if TT_SHORT:
+                # коротко: что выбрать — следующий сет и тотал, у каждого своё решение
+                decs = [x for x in (decide([c], t["risky"]) for c in cands) if x]
+                rows = []
+                for d in decs:
+                    odd = f" @ {d['odd']}" if d.get("odd") else ""
+                    if d["key"][0] == "set":
+                        rows.append(f"{d['key'][1]}-й сет: {d['label'].split(' — ', 1)[-1]} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
+                    else:
+                        rows.append(f"Тотал {d['label'].replace('тотал очков ', '')}: {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
+                if not rows:
+                    return
+                text = (f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, идёт {t['cur_no']}-й"
+                        + (" · ⚠️ договорные" if t["risky"] else "") + "\n" + "\n".join(rows))
+                short = True
+                act = [d for d in decs if d["lvl"] != "ПРОПУСК"]
+                if act:
+                    dec, extra = act[0], act[1:]
+                else:
+                    extra = []
+            if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""), top=dec_head(dec),
+                         short=short) \
                     and TT_TG_KINDS is not None and "ПРОГНОЗ" in TT_TG_KINDS and FORECASTS != "off":
                 tr = self.track.setdefault(t["id"], {"sets": {}, "n": 0, "ok": 0})
                 if dec:
                     tr.setdefault("dec", []).append(dec)
+                if short:
+                    tr.setdefault("dec", []).extend(extra)
                 for k, (pl, w, _) in fut:
                     if TT_NEXT_ONLY and k != t["cur_no"] + 1:
                         continue
@@ -3006,12 +3035,26 @@ PICK_TTL = 300           # сравниваются все, что пришли 
 _DEC_RE = re.compile(r"^(🟢 БРАТЬ|🟡 ОСТОРОЖНО): (.+?)(?: @ ([\d.]+))? \((\d+)%[^)]*\)")
 _SKIP_RE = re.compile(r"^⚪ ПРОПУСК — .*?\(лучшее: (.+?) (\d+)%(?: @ ([\d.]+))?\)")
 _SPORT_ICON = {"🏓": "tt", "⚽": "fb", "🏒": "hockey", "🎾": "tennis"}
+_SHORT_RE = re.compile(r"^(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|⚪ ПРОПУСК)")
 
 
 def pick_parse(text):
     """Из пересланных/вставленных сообщений бота достаём решения: подпись, шанс, кэф, матч, вид спорта."""
     lines = [x.strip() for x in text.splitlines()]
     out = []
+    head = ""
+    for ln in lines:
+        if ln.startswith("🏓 ") and " – " in ln:
+            head = ln
+        m = _SHORT_RE.match(ln)
+        if m and head:
+            lvl = {"🟢": "БРАТЬ", "🟡": "ОСТОРОЖНО", "⚪": "ПРОПУСК"}[m.group(5)[:1]]
+            label = (m.group(1) + (" — " + m.group(2).strip() if m.group(2).strip() else "")).strip()
+            out.append({"lvl": lvl, "label": label, "p": int(m.group(3)) / 100,
+                        "odd": float(m.group(4)) if m.group(4) else None,
+                        "title": head[2:].split(" · ")[0].strip()[:60], "sport": "tt", "risky": "договорные" in head})
+    if out:
+        return out
     for i, ln in enumerate(lines):
         m, lvl = _DEC_RE.match(ln), None
         if m:
@@ -3063,16 +3106,8 @@ def pick_best(text, dbs):
     rank = []
     for _, it in PICK_BUF:
         pr, cal = pick_calib(dbs.get(it["sport"]), it["p"])
-        ev = (pr * it["odd"] - 1) * 100 if it["odd"] else None
-        lvl, why = "БРАТЬ" if pr >= 0.65 else "ОСТОРОЖНО" if pr >= 0.57 else "ПРОПУСК", ""
-        if ev is None and lvl == "БРАТЬ":
-            lvl, why = "ОСТОРОЖНО", "нет кэфа — выгоду не проверить"
-        if ev is not None and ev < 0:
-            lvl, why = "ПРОПУСК", f"кэф {it['odd']} ниже справедливого {1 / pr:.2f}"
-        elif ev is not None and ev < DEC_EV_TAKE and lvl == "БРАТЬ":
-            lvl, why = "ОСТОРОЖНО", "кэф почти справедливый"
-        if it["risky"] and lvl == "БРАТЬ":
-            lvl, why = "ОСТОРОЖНО", "лига с риском договорных"
+        d = _dec_one([(it["label"], pr, 2, ("x",), it["odd"])], it["risky"], DEC_RULE)   # то же правило, что в прогнозах
+        lvl, why, ev = d["lvl"], d["why"], d["ev"]
         rank.append(((LVL_RANK[lvl], ev if ev is not None else -99, pr), it, pr, ev, lvl, why, cal))
     rank.sort(key=lambda x: x[0], reverse=True)
     out = [f"🏆 ЛУЧШЕЕ ИЗ {len(rank)} (присланные за 5 мин)"]
