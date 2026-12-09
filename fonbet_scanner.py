@@ -690,6 +690,10 @@ class TGRouter:
     def send(self, text, route=None, chat=None):
         b = self.bot(route)
         b.send(text, route, chat)
+        if not globals().get("BOARD", True):      # на сервере — строка в журнал о каждой отправке
+            first = next((x for x in text.splitlines() if x.strip()), "")[:70]
+            itog = " ИТОГ" if "ИТОГ" in text and "ИТОГ" not in first else ""
+            print(f"→ TG[{route or 'осн'}]{itog} {first}", flush=True)
         chats = self.cfg.get("chats") or {}
         hot = chats.get("hot")
         tgt = chat or chats.get(route) or self.cfg.get("chat_id")
@@ -4790,7 +4794,8 @@ def run():
             elif not BOARD and time.time() - last_status > 60:
                 last_status = time.time()
                 ntt = sum(1 for t in tt.last.values() if t["started"] and not t["fin"]) if tt else 0
-                print(f"— {datetime.now():%H:%M:%S} live-футбол: {len(matches)}, настольный теннис: {ntt}, "
+                trk = " · жду итогов: " + ", ".join(f"{n} {len(getattr(o, 'track', {}))}" for o, n, _ in persist)
+                print(f"— {datetime.now():%H:%M:%S}{trk} · live-футбол: {len(matches)}, настольный теннис: {ntt}, "
                       f"трафик: {feed.data_kb / 1024:.1f} МБ")
         except KeyboardInterrupt:
             save_all()
