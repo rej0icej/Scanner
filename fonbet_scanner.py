@@ -2694,6 +2694,7 @@ class TTScanner:
         d = decide([cand], t["risky"], self.db)
         if not d:
             return
+        d["lg"] = league_key(t.get("league"))
         odd = f" @ {d['odd']}" if d.get("odd") else (odd_hint(d["p"], d["key"]) if d["lvl"] != "ПРОПУСК" else "")
         text = (f"{self.short_head(t)}\n🔄 {nxt}-й сет (уточнено по ходу {t['cur_no']}-го, {a}:{b}): "
                 f"{d['label'].split(' — ', 1)[-1]} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
@@ -2762,6 +2763,10 @@ class TTScanner:
             if TT_SHORT:
                 # коротко: что выбрать — следующий сет и тотал, у каждого своё решение
                 decs = [x for x in (decide([c], t["risky"], self.db) for c in cands) if x]
+                lg = league_key(t.get("league"))
+                for d in decs:
+                    d["lg"] = lg
+                    lad_gate(self.db, d, t["done"], lg)
                 rows = []
                 for d in decs:
                     odd = f" @ {d['odd']}" if d.get("odd") else ""
@@ -2774,7 +2779,8 @@ class TTScanner:
                         live = len(d["key"]) > 3 and d["key"][3] == "live"
                         rows.append(f"{'🐶 андердог · ' if isdog else ''}{'▶️ ' if live else ''}{k}-й сет: {nm} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}"
                                     + (f" · идёт сейчас {t['cur'][0]}:{t['cur'][1]}" if live else "")
-                                    + (f" · если сет будет ({pct(plmap[k])})" if k > t["cur_no"] + 1 and k in plmap else ""))
+                                    + (f" · если сет будет ({pct(plmap[k])})" if k > t["cur_no"] + 1 and k in plmap else "")
+                                    + (f" · {d['lad']}" if d.get("lad") else ""))
                         if False:
                             so = t["sets_odds"].get(k)
                             fo = f" @ {so[1] if sd == 1 else so[0]}" if so else ""
@@ -4038,6 +4044,85 @@ def decide(cands, risky=False, db=None):
     return d
 
 
+LAD_MIN, LAD_DEPTH = 30, 3     # от скольких ставок лесенка влияет на цвет; сколько прошлых сетов смотрим
+
+
+def lad_pat(winners, k, side):
+    """Ход прошлых сетов глазами того, на кого ставим: В — он взял сет, П — проиграл (последние LAD_DEPTH)."""
+    prior = [winners.get(j) for j in range(1, k)]
+    if any(w is None for w in prior):
+        return None
+    return "".join("В" if w == side else "П" for w in prior[-LAD_DEPTH:]) or "—"
+
+
+def lad_log(db, d, winners, ok):
+    key = tuple(d.get("key") or ())
+    if d.get("lg") is None or len(key) < 3 or key[0] != "set":
+        return
+    pat = lad_pat(winners, key[1], key[2])
+    if pat is None:
+        return
+    db.execute("CREATE TABLE IF NOT EXISTS lad_dec(ts REAL, lg TEXT, setno INT, live INT, pat TEXT, p REAL, odd REAL, ok INT)")
+    db.execute("INSERT INTO lad_dec VALUES(?,?,?,?,?,?,?,?)", (time.time(), d["lg"], key[1], int("live" in key),
+                                                                 pat, d["p"], d.get("odd"), int(ok)))
+
+
+def lad_stats(db, lg, pat, live):
+    """По этой лесенке: сначала в этой лиге, если ставок мало — по всем лигам. (n, зашло, ROI, погрешность, где)."""
+    try:
+        for where, q, a in ((f"«{lg}»", "lg=? AND", (lg,)), ("все лиги", "", ())):
+            rows = db.execute(f"SELECT odd, ok FROM lad_dec WHERE {q} pat=? AND live=? AND odd IS NOT NULL "
+                              "ORDER BY ts DESC LIMIT 300", a + (pat, int(live))).fetchall()
+            if len(rows) >= LAD_MIN or not q:
+                if not rows:
+                    return None
+                xs = [(o - 1) if ok else -1.0 for o, ok in rows]
+                n = len(xs)
+                m = sum(xs) / n
+                se = (max(0.0, sum(x * x for x in xs) / n - m * m) / n) ** 0.5
+                return n, sum(ok for _, ok in rows) / n, m, se, where
+    except sqlite3.Error:
+        return None
+
+
+def lad_gate(db, d, done, lg):
+    """Цвет ставки на сет по истории таких же лесенок: в минусе — ⚫, плюс доказан — пометка."""
+    key = tuple(d.get("key") or ())
+    if len(key) < 3 or key[0] != "set" or key[1] - 1 > len(done):
+        return
+    pat = lad_pat({j: (1 if a > b else 2) for j, (a, b) in enumerate(done, start=1)}, key[1], key[2])
+    st = pat and lad_stats(db, lg, pat, "live" in key)
+    if not st or st[0] < LAD_MIN:
+        return
+    n, hit, roi, se, where = st
+    if roi <= MKT_ROI and d["lvl"] != "ПРОПУСК":
+        d["lvl"], d["why"] = "ПРОПУСК", f"лесенка {pat} ({where}) в минусе: {n} ст., ROI {roi:+.0%}"
+        d["lad"] = f"🪜 {pat}: минус {roi:+.0%} ({n})"
+    elif roi - se > 0:
+        d["lad"] = f"🪜 {pat}: плюс {roi:+.0%} ({n})"
+    else:
+        d["lad"] = f"🪜 {pat}: {roi:+.0%} ({n})"
+
+
+def lad_report(db):
+    try:
+        rows = db.execute("SELECT live, pat, odd, ok FROM lad_dec WHERE odd IS NOT NULL").fetchall()
+    except sqlite3.Error:
+        rows = []
+    if not rows:
+        return "Лесенки по ставкам: пока пусто — копится с каждого сыгравшего решения на сет."
+    g = {}
+    for live, pat, odd, ok in rows:
+        g.setdefault((live, pat), []).append((odd - 1) if ok else -1.0)
+    out = ["Лесенки по ставкам (В — наш игрок взял прошлый сет, П — проиграл; последние сеты слева направо):"]
+    for (live, pat), xs in sorted(g.items(), key=lambda kv: -len(kv[1]))[:14]:
+        n = len(xs)
+        m = sum(xs) / n
+        out.append(f"  {'▶️ идущий' if live else 'следующий'} после {pat}: {n} ст., "
+                   f"зашло {sum(1 for x in xs if x > 0) / n:.0%}, ROI {m:+.0%}" + ("  (мало)" if n < LAD_MIN else ""))
+    return "\n".join(out)
+
+
 def dec_ident(key):
     """Одна ставка на рынок в матче: тотал — один (линия меняется — берём последнюю), сет N — один."""
     key = tuple(key or ())
@@ -4131,6 +4216,8 @@ def dec_report(db, tr, facts, title="Решение"):
             src_stat(db, "Решение " + d["lvl"], ok)
             dec_roi_add(db, d.get("rule", "ev"), d, ok)
             dec_log_add(db, d, ok)
+            if facts.get("set"):
+                lad_log(db, d, facts["set"], ok)
             alt = d.get("alt")
             if alt:
                 ok2 = dec_resolve(alt, facts)
@@ -5622,7 +5709,7 @@ def bot_answer(text, sc, tt):
     if ans:
         return ans
     if q in ("лесенки", "лесенка", "ladders", "ladder"):
-        return tt.hist.ladder_report() if getattr(tt, "hist", None) else "Настольный теннис выключен."
+        return (tt.hist.ladder_report() + "\n\n" + lad_report(tt.db)) if getattr(tt, "hist", None) else "Настольный теннис выключен."
     if q in ("сеты", "по сетам", "номер сета", "setno"):
         return setno_report(tt.db if tt else None)
     if q in ("сравнение", "сравни", "compare", "спорт"):
@@ -6737,7 +6824,7 @@ if __name__ == "__main__":
         BOARD = False
         C = {k: "" for k in C}
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "setno": lambda: print(setno_report()), "tg": tg_check, "compare": lambda: print(compare_report()), "ladders": lambda: print(SetHistory(db_open("tt")).ladder_report()),
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "setno": lambda: print(setno_report()), "tg": tg_check, "compare": lambda: print(compare_report()), "ladders": lambda: print(SetHistory(db_open("tt")).ladder_report() + "\n\n" + lad_report(db_open("tt"))),
          "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check, "api": api_check, "daily": daily_cmd}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
