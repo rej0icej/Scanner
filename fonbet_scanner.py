@@ -1861,7 +1861,7 @@ class TTLearn:
         self.db = db
         db.execute("""CREATE TABLE IF NOT EXISTS tt_pred(ts REAL, id INT, stage INT, kind TEXT, risky INT,
                       pm REAL, pk REAL, pf REAL, y REAL, PRIMARY KEY(id, stage, kind))""")
-        for col in ("c1", "c2", "line"):
+        for col in ("c1", "c2", "line", "c3", "c4", "c5"):
             try:
                 db.execute(f"ALTER TABLE tt_pred ADD COLUMN {col} REAL DEFAULT 0")
             except sqlite3.Error:
@@ -1912,22 +1912,33 @@ class TTLearn:
 
     @staticmethod
     def ctx(t):
-        """«Лесенка»: каким был прошлый сет — разница очков (за 1-го игрока, −1…1) и был ли «больше-меньше» (10:10+)."""
-        if not t.get("done"):
-            return 0.0, 0.0
-        a, b = t["done"][-1]
-        return max(-1.0, min(1.0, (a - b) / 11)), 1.0 if min(a, b) >= 10 else 0.0
+        """Контекст для обучения (только для себя, в сообщения не идёт), всё — со стороны 1-го игрока:
+        c1 — разница очков в прошлом сете (−1…1), c2 — был ли он на «больше-меньше» (10:10+),
+        c3 — счёт по сетам (s1 − s2) / 3, c4 — кто взял прошлый сет (+1 / −1),
+        c5 — серия сетов подряд у одного игрока (+ у 1-го, − у 2-го) / 3."""
+        done = t.get("done") or []
+        if not done:
+            return 0.0, 0.0, 0.0, 0.0, 0.0
+        a, b = done[-1]
+        w = [1 if x > y else -1 for x, y in done]
+        run = 0
+        for v in reversed(w):
+            if v != w[-1]:
+                break
+            run += v
+        return (max(-1.0, min(1.0, (a - b) / 11)), 1.0 if min(a, b) >= 10 else 0.0,
+                max(-1.0, min(1.0, sum(w) / 3)), float(w[-1]), max(-1.0, min(1.0, run / 3)))
 
     @staticmethod
-    def feats(pm, pk, c1=0.0, c2=0.0):
+    def feats(pm, pk, c1=0.0, c2=0.0, c3=0.0, c4=0.0, c5=0.0):
         lk = logit(pk if pk is not None else pm)
-        return [1.0, logit(pm), lk, c1 or 0.0, (c2 or 0.0) * lk]
+        return [1.0, logit(pm), lk, c1 or 0.0, (c2 or 0.0) * lk, c3 or 0.0, c4 or 0.0, c5 or 0.0]
 
     def log(self, t, stage, kind, pm, pk, pf):
-        c1, c2 = self.ctx(t) if kind == "set" else (0.0, 0.0)
-        self.db.execute("INSERT OR IGNORE INTO tt_pred(ts, id, stage, kind, risky, pm, pk, pf, y, c1, c2) "
-                        "VALUES(?,?,?,?,?,?,?,?,NULL,?,?)",
-                        (time.time(), t["id"], stage, kind, int(bool(t.get("risky"))), pm, pk, pf, c1, c2))
+        c = self.ctx(t) if kind == "set" else (0.0,) * 5
+        self.db.execute("INSERT OR IGNORE INTO tt_pred(ts, id, stage, kind, risky, pm, pk, pf, y, c1, c2, c3, c4, c5) "
+                        "VALUES(?,?,?,?,?,?,?,?,NULL,?,?,?,?,?)",
+                        (time.time(), t["id"], stage, kind, int(bool(t.get("risky"))), pm, pk, pf, *c))
 
     def resolve(self, mid, kind, y, stage=None):
         q = "UPDATE tt_pred SET y=? WHERE id=? AND kind=? AND y IS NULL"
@@ -1953,26 +1964,26 @@ class TTLearn:
         except Exception as e:
             LOG.append(f"⚠️ подбор веса: {e}")
         for kind in ("set", "match", "tover"):
-            rows = self.db.execute("SELECT pm, pk, y, c1, c2 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
+            rows = self.db.execute("SELECT pm, pk, y, c1, c2, c3, c4, c5 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
                                    "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
             self.n[kind] = len(rows)
             if len(rows) < LEARN_MIN:
                 self.w.pop(kind, None)
                 continue
-            prior = [0.0, BLEND, 1 - BLEND, 0.0, 0.0]
+            prior = [0.0, BLEND, 1 - BLEND, 0.0, 0.0, 0.0, 0.0, 0.0]
             w = list(self.w.get(kind, prior))
             if len(w) != len(prior):
                 w = list(prior)
-            X = [self.feats(pm, pk, c1, c2) for pm, pk, _, c1, c2 in rows]
-            Y = [y for _, _, y, _, _ in rows]
-            n = len(rows)
+            X = [self.feats(pm, pk, *c) for pm, pk, _, *c in rows]
+            Y = [r[2] for r in rows]
+            n, k = len(rows), len(prior)
             for _ in range(200):
-                g = [0.0] * 5
+                g = [0.0] * k
                 for x, y in zip(X, Y):
                     e = sigm(sum(a * b for a, b in zip(w, x))) - y
-                    for j in range(5):
+                    for j in range(k):
                         g[j] += e * x[j]
-                w = [w[j] - 0.5 * (g[j] / n + LEARN_L2 * (w[j] - prior[j])) for j in range(5)]
+                w = [w[j] - 0.5 * (g[j] / n + LEARN_L2 * (w[j] - prior[j])) for j in range(k)]
             self.w[kind] = w
         # калибровка: когда говорили «60–70%», как часто сбывалось на деле
         self.cal = {}
@@ -2035,7 +2046,7 @@ class TTLearn:
             return pm if pk is None else BLEND * pm + (1 - BLEND) * pk
         q = sigm(sum(a * b for a, b in zip(w, self.feats(pm, pk, *ctx))))
         if pk is not None:   # не выходим за пределы модели и рынка: «46% при модели 31% и рынке 38%» — ошибка
-            q = min(max(q, min(pm, pk) - 0.03), max(pm, pk) + 0.03)
+            q = min(max(q, min(pm, pk) - 0.05), max(pm, pk) + 0.05)
         return q
 
     def tbias(self, risky):
@@ -2045,9 +2056,9 @@ class TTLearn:
         """Точность: как часто фаворит прогноза побеждал; ошибка (Brier) у модели, рынка и итоговая; тотал."""
         out = []
         for kind, title in (("set", "Следующий сет"), ("match", "Матч"), ("tover", "Тотал очков (больше/меньше линии)")):
-            rows = self.db.execute("SELECT pm, pk, pf, y, c1, c2 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
+            rows = self.db.execute("SELECT pm, pk, pf, y, c1, c2, c3, c4, c5 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
                                    "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
-            cx = [(c1 or 0.0, c2 or 0.0) for *_, c1, c2 in rows]
+            cx = [tuple(c or 0.0 for c in r[4:]) for r in rows]
             rows = [r[:4] for r in rows]
             if not rows:
                 out.append(f"{title}: пока нет проверенных прогнозов")
@@ -2081,6 +2092,13 @@ class TTLearn:
                      "после сета на «больше-меньше» следующий сет непредсказуемее" if w[4] < -0.05 else \
                      "«больше-меньше» в прошлом сете не влияет"
                 ladder = f"\n  лесенка: {d1}; {d2} (веса {w[3]:+.2f} / {w[4]:+.2f})"
+                if len(w) >= 8:
+                    def eff(v, plus, minus):
+                        return plus if v > 0.05 else minus if v < -0.05 else "не влияет"
+                    ladder += ("\n  счёт по сетам: ведущий по сетам — " + eff(w[5], "чаще берёт и следующий", "чаще уступает следующий")
+                               + f" ({w[5]:+.2f}); взявший прошлый сет — " + eff(w[6], "чаще берёт и следующий", "чаще уступает следующий")
+                               + f" ({w[6]:+.2f}); серия сетов подряд — " + eff(w[7], "продолжается", "обрывается")
+                               + f" ({w[7]:+.2f})")
             ws = (f"\n  веса: модель {w[1]:.2f} · рынок {w[2]:.2f}{ladder}" if w
                   else f"\n  обучение включится с {LEARN_MIN} прогнозов (сейчас {n})")
             out.append(f"{title}: проверено {n}, фаворит прогноза выиграл в {hit * 100:.0f}% (ошибка {bf:.3f})"
