@@ -2729,7 +2729,7 @@ class TTScanner:
                     rows.insert(0, "👉 СТАВКА: " + b["label"].replace("🐶 ", "").replace("тотал очков ", "Тотал ")
                                 + (f" @ {b['odd']}" if b.get("odd") else odd_hint(b["p"]))
                                 + (" — андердог, против рынка" if b["label"].startswith("🐶") else "")
-                                + f" ({DEC_ICON[b['lvl']]})")
+                                + f" ({DEC_ICON[b['lvl']]}) · ставка {max(1, round(BANK * 0.01))} (1% банка)")
                 if vl:
                     rows += ["Варианты:"] + vl
                 text = (f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, идёт {t['cur_no']}-й"
@@ -3325,8 +3325,8 @@ def _dec_contra(cands, risky, rule):
         else:
             e = _edge(p, CONTRA_ODD)
             lvl, why = ("ОСТОРОЖНО", "кэфа ещё нет") if e >= CONTRA_CARE else ("ПРОПУСК", "")
-        if risky and lvl == "БРАТЬ":
-            lvl, why = "ОСТОРОЖНО", "лига с риском договорных"
+        if risky and lvl != "ПРОПУСК":
+            lvl, why = "ПРОПУСК", "лига с риском договорных — не ставим, только учимся"
         d = {"lvl": lvl, "label": label, "p": p, "key": key, "risky": risky, "odd": odd, "ev": ev, "why": why,
              "rule": rule, "raw": raw}
         score = (LVL_RANK[lvl], e)
@@ -3733,7 +3733,9 @@ def daily_send(cfg, tg, scanners):
     for route, db in scanners:
         if not dec_log_rows(db, time.time() - 86400):
             continue
-        tg.send(f"📊 {ROUTE_NAMES.get(route, route)} · СВОДКА ЗА СУТКИ\n" + "\n".join(daily_lines(db) + streak_lines(db)),
+        mk = mkt_lines(db)
+        tg.send(f"📊 {ROUTE_NAMES.get(route, route)} · СВОДКА ЗА СУТКИ\n" + "\n".join(daily_lines(db) + streak_lines(db)
+                                                                                 + ([mk] if mk else [])),
                 route=route)
 
 
@@ -3810,7 +3812,7 @@ def dec_rule_refresh(db):
         DEC_RULE = new
 
 
-MKT_WIN, MKT_MIN, MKT_ROI = 80, 30, -0.05   # рынок в минусе (последние 80 подходящих, от 30) — решения по нему молча
+MKT_WIN, MKT_MIN, MKT_ROI = 150, 50, -0.05   # рынок в минусе (последние 80 подходящих, от 30) — решения по нему молча
 _MKT_CACHE = {}
 
 
@@ -3840,13 +3842,21 @@ def mkt_stats(db):
     for label, p, odd, ok in rows:
         if not qual(p, odd):
             continue
-        r = res.setdefault(mkt_type(label), [0, 0, 0.0])
+        r = res.setdefault(mkt_type(label), [0, 0, 0.0, 0.0])
         if r[0] >= MKT_WIN:
             continue
+        x = (odd - 1) if ok else -1.0
         r[0] += 1
         r[1] += ok
-        r[2] += (odd - 1) if ok else -1
-    out = {k: (n, w / n, pf / n) for k, (n, w, pf) in res.items() if n}
+        r[2] += x
+        r[3] += x * x
+    out = {}
+    for k, (n, w, pf, sq) in res.items():
+        if n:
+            m = pf / n
+            se = (max(0.0, sq / n - m * m) / n) ** 0.5
+            out[k] = (n, w / n, m, se)
+    out = {k: v for k, v in out.items()}
     _MKT_CACHE[id(db)] = (time.time(), out)
     return out
 
@@ -3857,9 +3867,9 @@ MKT_PROVE = True      # рынок молчит, пока сам не докаж
 def mkt_muted(db, label):
     st = mkt_stats(db).get(mkt_type(label))
     if MKT_PROVE:
-        if st and st[0] >= MKT_MIN and st[2] > 0:
+        if st and st[0] >= MKT_MIN and st[2] - st[3] > 0:     # плюс больше погрешности, а не случайный
             return None
-        return st or (0, 0, 0)
+        return st or (0, 0, 0, 0)
     return st if st and st[0] >= MKT_MIN and st[2] <= MKT_ROI else None
 
 
@@ -3995,12 +4005,13 @@ def dec_summary(db):
 
 
 def mkt_lines(db):
-    st = [(k, v) for k, v in sorted(mkt_stats(db).items()) if v[0] >= 5]
+    st = [(k, v[:3]) for k, v in sorted(mkt_stats(db).items()) if v[0] >= 5]
     if not st:
         return ""
     return f"Рынки ({qual_name()}, ставка 1): " + " · ".join(
-        f"{k} {n} ст., ROI {r:+.0%}" + ((" ✅ в плюсе — присылаю" if n >= MKT_MIN and r > 0 else
-                                        " ⛔ молчит: минус" if n >= MKT_MIN else " ⏳ молчит: копит данные")
+        f"{k} {n} ст., ROI {r:+.0%}" + ((" ✅ в плюсе — присылаю" if not mkt_muted(db, k if k != "андердог" else "🐶 x") else
+                                        " ⏳ молчит: копит данные" if n < MKT_MIN else
+                                        " ⛔ молчит: минус" if r <= 0 else " ⏳ молчит: плюс пока в пределах случайности")
                                        if MKT_PROVE else
                                        (" ⛔ отключён" if n >= MKT_MIN and r <= MKT_ROI else " (мало)" if n < MKT_MIN else "")) for k, (n, a, r) in st)
 
