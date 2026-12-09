@@ -106,6 +106,8 @@ VALUE_MUTE_N, VALUE_MUTE_ROI = 40, -5   # VALUE-рынок в минусе (ROI 
                                         # но продолжает ставить «на бумаге»; вернётся, когда выйдет в плюс
 LEARN_L2 = 0.02           # осторожность обучения (тянет веса к «модель и рынок пополам»)
 HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
+AHEAD_ONLY = True        # хоккей, большой теннис, футбол: только live, прогноз НАПЕРЁД (следующие периоды/сеты/тайм,
+                         # исход и тотал) + итог по каждому прогнозу (✅/❌). Остальное — только в базу.
 FB_GOALS_ONLY = True     # футбол: в Telegram только «БУДЕТ ГОЛ» (и итог ✅/❌), остальное — только в базу
 FB_GOAL_BREW_MIN = 0.30  # в этом режиме сигнал по кэфам — только если шанс гола за 10 мин уже >= 30%
 FB_GOAL_COOL = 900       # «БУДЕТ ГОЛ» по одному матчу не чаще раза в 15 мин
@@ -2409,6 +2411,96 @@ def tennis_scores(a, b, s, need):
     return sorted(out.items(), key=lambda kv: -kv[1])[:3]
 
 
+def pick3(p3, names):
+    """Самый вероятный из трёх исходов: (индекс, имя)."""
+    i = max(range(3), key=lambda k: p3[k])
+    return i, names[i]
+
+
+def res3(d):
+    return 0 if d > 0 else 1 if d == 0 else 2
+
+
+def p_over_line(line, cur, lam):
+    """Шанс, что итоговый тотал (уже забито cur + ещё Пуассон(lam)) будет больше line."""
+    try:
+        L = float(line)
+    except (TypeError, ValueError):
+        return None
+    return p_at_least(int(math.floor(L - cur)) + 1, lam)
+
+
+def tn_set_dist(g1, g2, q):
+    """Остаток сета в большом теннисе с геймов g1:g2: {(взял_первый, геймов_в_сете): вероятность}.
+    Гейм первый берёт с вер. q; при 6:6 — тай-брейк (тоже q)."""
+    memo = {}
+
+    def rec(x, y):
+        if (x >= 6 and x - y >= 2) or x >= 7:
+            return {(True, x + y): 1.0}
+        if (y >= 6 and y - x >= 2) or y >= 7:
+            return {(False, x + y): 1.0}
+        if x == 6 and y == 6:
+            return {(True, 13): q, (False, 13): 1 - q}
+        if (x, y) not in memo:
+            out = {}
+            for k, v in rec(x + 1, y).items():
+                out[k] = out.get(k, 0) + q * v
+            for k, v in rec(x, y + 1).items():
+                out[k] = out.get(k, 0) + (1 - q) * v
+            memo[(x, y)] = out
+        return memo[(x, y)]
+    return rec(g1, g2)
+
+
+def tn_q_for(sp, g1=0, g2=0):
+    """Шанс взять гейм, при котором шанс взять сет (с текущих геймов) = sp."""
+    lo, hi = 0.02, 0.98
+    for _ in range(25):
+        mid = (lo + hi) / 2
+        w = sum(v for (a, _), v in tn_set_dist(g1, g2, mid).items() if a)
+        lo, hi = (mid, hi) if w < sp else (lo, mid)
+    return (lo + hi) / 2
+
+
+def tn_ahead(a, b, g1, g2, games_done, p_open, p_live, need, live_set):
+    """Большой теннис наперёд: шанс каждого следующего сета, матча и распределение тотала геймов."""
+    sp0 = tennis_set_p(0, 0, p_open, need)
+    q0 = tn_q_for(sp0)
+    fresh = tn_set_dist(0, 0, q0)
+    if live_set:
+        M = lambda x, y: tennis_match_prob(x, y, sp0, need)
+        den = M(a + 1, b) - M(a, b + 1)
+        c = (p_live - M(a, b + 1)) / den if den > 1e-6 else sp0
+        c = min(0.97, max(0.03, c))
+        cur = tn_set_dist(g1, g2, tn_q_for(c, g1, g2))
+    else:
+        cur = fresh
+    states = {}
+    for (w, g), v in cur.items():
+        k = (a + w, b + (not w), games_done + g)
+        states[k] = states.get(k, 0) + v
+    sets, total, pmatch = {}, {}, 0.0
+    setno = a + b + 2
+    while states:
+        nxt, played, won = {}, 0.0, 0.0
+        for (x, y, G), v in states.items():
+            if x >= need or y >= need:
+                total[G] = total.get(G, 0) + v
+                pmatch += v * (x >= need)
+                continue
+            played += v
+            for (w, g), u in fresh.items():
+                k = (x + w, y + (not w), G + g)
+                nxt[k] = nxt.get(k, 0) + v * u
+                won += v * u * w
+        if played > 1e-9:
+            sets[setno] = (played, won / played)
+        states, setno = nxt, setno + 1
+    mean = sum(G * v for G, v in total.items())
+    return {"sets": sets, "match": pmatch, "total": total, "mean": mean}
+
+
 class SportScanner:
     """Хоккей и большой теннис: счёт, падение кэфа, прогнозы до начала и в перерывах. Своя база и свой чат."""
 
@@ -2418,6 +2510,7 @@ class SportScanner:
         self.root = "хоккей" if sport == "hockey" else "теннис"
         self.last, self.hist, self.cool, self.fc_sent, self.brk = {}, {}, {}, set(), {}
         self.anchor, self.reg, self.bet_mk, self.gone = {}, {}, set(), {}
+        self.track, self.ah_sent, self.snaps, self.p_open = {}, set(), {}, {}
 
     # --- хоккей: своя модель (сила команд до матча + время + счёт) ---
     def hk_set_anchor(self, m, pre):
@@ -2584,8 +2677,9 @@ class SportScanner:
         r2 = lambda v: round(v, 2) if v else "-"
         odds = f"\nП1 {r2(m['p1'])}" + (f" · X {r2(m['x'])}" if m["x"] else "") + f" · П2 {r2(m['p2'])}" \
             + (f" · ТБ{m['tline']} {m['tover']} / ТМ {m['tunder']}" if m["tline"] else "")
-        self.tg.send(f"{'🔥 ВАЖНО · ' if hot else ''}{self.icon} {kind}{when}\n{head}\n{m['league']}\n{text}{odds}",
-                     route=self.sport)
+        if not AHEAD_ONLY or kind in ("ПРОГНОЗ", "VALUE"):
+            self.tg.send(f"{'🔥 ВАЖНО · ' if hot else ''}{self.icon} {kind}{when}\n{head}\n{m['league']}\n{text}{odds}",
+                         route=self.sport)
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (time.time(), m["id"], kind, "", m.get("minute"), m["s1"], m["s2"], text[:500]))
 
@@ -2613,6 +2707,8 @@ class SportScanner:
                 f"Вероятный счёт по сетам: {top}\n(до {need} выигранных сетов; расчёт по кэфам Фонбета)")
 
     def fc(self, m, stage, title):
+        if AHEAD_ONLY:
+            return          # старые прогнозы (до начала, в перерывах) заменены прогнозом наперёд
         if (m["id"], stage) in self.fc_sent or FORECASTS == "off" or FORECASTS == "hot":
             return
         text = self.forecast(m)
@@ -2620,6 +2716,228 @@ class SportScanner:
             return
         self.fc_sent.add((m["id"], stage))
         self.send(m, "ПРОГНОЗ", f"{title}\n{text}", (m["id"], "fc", stage))
+
+    # --- прогноз НАПЕРЁД и итог по каждому прогнозу ---
+    def tn_need(self, m):
+        lg = m["league"].lower()
+        return 3 if ("шлем" in lg or "slam" in lg) and "жен" not in lg and "wta" not in lg else 2
+
+    def ahead(self, m, prev):
+        if not AHEAD_ONLY:
+            return
+        try:
+            (self.ahead_hockey if self.sport == "hockey" else self.ahead_tennis)(m, prev)
+        except Exception as e:      # прогноз — не повод ронять сканер
+            emit(f"{C['y']}⚠️ {self.icon} прогноз наперёд: {e}{C['x']}")
+
+    def ahead_tennis(self, m, prev):
+        mid, a, b = m["id"], m["s1"], m["s2"]
+        need = self.tn_need(m)
+        tr = self.track.get(mid)
+        # итог сета, на который был прогноз
+        if prev and tr and a + b > prev["s1"] + prev["s2"]:
+            k = a + b
+            if k in tr["sets"]:
+                w = tr["sets"].pop(k)
+                won1 = a > prev["s1"]
+                fav, pf = (m["t1"], w) if w >= 0.5 else (m["t2"], 1 - w)
+                winner = m["t1"] if won1 else m["t2"]
+                g = f" {m['parts'][k - 1][0]}:{m['parts'][k - 1][1]}" if len(m["parts"]) >= k else ""
+                tr["n"] += 1
+                tr["ok"] += winner == fav
+                self.tg.send(f"{'✅' if winner == fav else '❌'} 🎾 ИТОГ ПРОГНОЗА · {k}-й сет\n{m['t1']} – {m['t2']}\n"
+                             f"Сет{g} — взял {winner}. Прогноз был: {fav} {pct(pf)}", route=self.sport)
+        if m["fin"] or max(a, b) >= need:
+            self.ahead_final(m)
+            return
+        if not (m["p1"] and m["p2"]):
+            return
+        P = (1 / m["p1"]) / (1 / m["p1"] + 1 / m["p2"])
+        live_set = len(m["parts"]) == a + b + 1
+        g1, g2 = m["parts"][-1] if live_set else (0, 0)
+        if mid not in self.p_open:
+            self.p_open[mid] = (P, a + b == 0 and g1 + g2 <= 2)    # сила игроков — по кэфам в начале матча
+        stage = a + b + 1
+        start = prev is None and a + b == 0 and g1 + g2 <= 2
+        if (mid, stage) in self.ah_sent or not (start or (prev and prev["s1"] + prev["s2"] != a + b)):
+            return
+        self.ah_sent.add((mid, stage))
+        games_done = sum(x + y for x, y in m["parts"][:a + b])
+        po, exact = self.p_open[mid]
+        r = tn_ahead(a, b, g1, g2, games_done, po, P, need, live_set)
+        lines = []
+        for k, (pl, w) in sorted(r["sets"].items()):
+            will = "" if pl > 0.995 else f" (будет с вер. {pct(pl)})"
+            lines.append(f"{k}-й сет{will}: {m['t1']} {pct(w)} · {m['t2']} {pct(1 - w)} → {m['t1'] if w >= 0.5 else m['t2']}")
+        lines.append(f"Матч: {m['t1']} {pct(r['match'])} · {m['t2']} {pct(1 - r['match'])}"
+                     + ("" if exact else " (начали следить по ходу матча — грубее)"))
+        tot = None
+        try:
+            L = float(m["tline"]) if m["tline"] else None
+        except ValueError:
+            L = None
+        if L and L >= 12:
+            over = sum(v for G, v in r["total"].items() if G > L)
+            if m["tover"] and m["tunder"]:
+                mk = (1 / m["tover"]) / (1 / m["tover"] + 1 / m["tunder"])
+                over = 0.4 * over + 0.6 * mk
+            tot = (L, over)
+            lines.append(f"Тотал геймов матча: ждём ~{r['mean']:.0f}; ТБ {L:g} — {pct(over)}, ТМ — {pct(1 - over)}")
+        else:
+            lines.append(f"Тотал геймов матча: ждём ~{r['mean']:.0f}")
+        fut = r["sets"]
+        hot = bool(fut) and abs(min(fut.items())[1][1] - 0.5) >= 0.15
+        self.send(m, "ПРОГНОЗ", f"Идёт {stage}-й сет — прогноз наперёд:\n" + "\n".join(lines),
+                  (mid, "ahead", stage), hot=False)
+        if FORECASTS == "off":
+            return
+        tr = self.track.setdefault(mid, {"sets": {}, "n": 0, "ok": 0})
+        for k, (pl, w) in fut.items():
+            tr["sets"][k] = w
+        tr["match"] = r["match"]
+        if tot:
+            tr["total"] = tot
+        tr["hot"] = hot
+
+    def hk_lams(self, m):
+        a = self.anchor.get(m["id"])
+        if a:
+            return a
+        pr = fb_probs(m, full=60)
+        if not pr:
+            return None
+        k = 60 / max(1.0, 60 - (m["minute"] or 0))
+        return pr["lam"] * pr["share"] * k, pr["lam"] * (1 - pr["share"]) * k, "live"
+
+    def ahead_hockey(self, m, prev):
+        mid, minute = m["id"], m["minute"]
+        if minute is None:
+            return
+        per = min(3, minute // 20 + 1)
+        sn = self.snaps.setdefault(mid, {})
+        if per not in sn and minute < 60:
+            ok = (minute - 20 * (per - 1) <= 2) and (per > 1 or m["s1"] + m["s2"] == 0)
+            sn[per] = (m["s1"], m["s2"]) if ok else None      # счёт на старте периода (None — не видели начало)
+        tr = self.track.get(mid)
+        names = None
+        if tr:
+            names = (m["t1"], "ничья", m["t2"])
+            for k in sorted(list(tr["per"])):
+                if k < per and sn.get(k) and sn.get(k + 1):
+                    d1, d2 = sn[k + 1][0] - sn[k][0], sn[k + 1][1] - sn[k][1]
+                    self.hk_period_result(m, tr, k, d1, d2, names)
+                elif k < per:
+                    tr["per"].pop(k)
+        if m["fin"]:
+            self.ahead_final(m)
+            return
+        self.hk_set_anchor(m, False)
+        start = prev is None and per == 1 and minute <= 2 and m["s1"] + m["s2"] == 0
+        changed = prev and prev.get("minute") is not None and min(3, prev["minute"] // 20 + 1) != per
+        if (mid, per) in self.ah_sent or not (start or changed) or minute >= 58:
+            return
+        lam = self.hk_lams(m)
+        if not lam:
+            return
+        self.ah_sent.add((mid, per))
+        lh, la, src = lam
+        names = (m["t1"], "ничья", m["t2"])
+        lines, per_fc = [], {}
+        for k in range(per + 1, 4):
+            h, w = lh / 3, la / 3
+            o = outcome(0, 0, h, w)
+            o15 = p_at_least(2, h + w)
+            i, nm = pick3(o, names)
+            per_fc[k] = (o, o15)
+            lines.append(f"{k}-й период: {m['t1']} {pct(o[0])} · ничья {pct(o[1])} · {m['t2']} {pct(o[2])} → {nm}; "
+                         f"больше 1.5 шайбы — {pct(o15)}")
+        mod = self.hk_model(m)
+        rem = max(0.5, 60 - min(60, minute))
+        h, w = (mod[0], mod[1]) if mod else (lh * rem / 60, la * rem / 60)
+        om = outcome(m["s1"], m["s2"], h, w)
+        lines.append(f"Матч (осн. время): {m['t1']} {pct(om[0])} · ничья {pct(om[1])} · {m['t2']} {pct(om[2])}"
+                     + ("" if src == "pre" else " (начали следить по ходу матча — грубее)"))
+        tot = None
+        over = p_over_line(m["tline"], m["s1"] + m["s2"], h + w)
+        if over is not None:
+            if m["tover"] and m["tunder"]:
+                mk = (1 / m["tover"]) / (1 / m["tover"] + 1 / m["tunder"])
+                over = 0.35 * over + 0.65 * mk
+            tot = (float(m["tline"]), over)
+            lines.append(f"Тотал матча (осн. время): ждём ~{m['s1'] + m['s2'] + h + w:.1f}; "
+                         f"ТБ {float(m['tline']):g} — {pct(over)}, ТМ — {pct(1 - over)}")
+        title = f"Идёт {per}-й период — прогноз наперёд:" if minute % 20 > 0 or minute == 0 \
+            else f"Перерыв, впереди {per}-й период — прогноз наперёд:"
+        self.send(m, "ПРОГНОЗ", title + "\n" + "\n".join(lines), (mid, "ahead", per))
+        if FORECASTS == "off":
+            return
+        tr = self.track.setdefault(mid, {"per": {}, "n": 0, "ok": 0})
+        tr["per"].update(per_fc)
+        tr["match"] = om
+        if tot:
+            tr["total"] = tot
+
+    def hk_period_result(self, m, tr, k, d1, d2, names):
+        o, o15 = tr["per"].pop(k)
+        i, nm = pick3(o, names)
+        act = res3(d1 - d2)
+        ok = act == i
+        side, pp = ("больше", o15) if o15 >= 0.5 else ("меньше", 1 - o15)
+        ok15 = (d1 + d2 >= 2) == (side == "больше")
+        tr["n"] += 1
+        tr["ok"] += ok
+        self.tg.send(f"{'✅' if ok else '❌'} 🏒 ИТОГ ПРОГНОЗА · {k}-й период\n{m['t1']} – {m['t2']}\n"
+                     f"Период {d1}:{d2} — {names[act]}. Прогноз был: {nm} {pct(o[i])}\n"
+                     f"{'✅' if ok15 else '❌'} Шайб в периоде: {d1 + d2} (прогноз: {side} 1.5 — {pct(pp)})",
+                     route=self.sport)
+
+    def ahead_final(self, m):
+        """Конец матча: итог по прогнозам (последний период/сет, исход, тотал)."""
+        mid = m["id"]
+        tr = self.track.pop(mid, None)
+        sn = self.snaps.pop(mid, {})
+        self.p_open.pop(mid, None)
+        if not tr:
+            return
+        lines = []
+        if self.sport == "hockey":
+            r1, r2 = self.reg.get(mid, (m["s1"], m["s2"]))
+            names = (m["t1"], "ничья", m["t2"])
+            if 3 in tr["per"] and sn.get(3):
+                self.hk_period_result(m, tr, 3, r1 - sn[3][0], r2 - sn[3][1], names)
+            lines.append(f"🏁 🏒 ИТОГ МАТЧА · {m['t1']} – {m['t2']}")
+            lines.append(f"Осн. время {r1}:{r2}" + (f", итог {m['s1']}:{m['s2']}" if (m["s1"], m["s2"]) != (r1, r2) else ""))
+            if tr["n"]:
+                lines.append(f"Периоды: угадано {tr['ok']} из {tr['n']}")
+            if tr.get("match"):
+                i, nm = pick3(tr["match"], names)
+                act = res3(r1 - r2)
+                lines.append(f"{'✅' if act == i else '❌'} Матч (осн. время): прогноз {nm} {pct(tr['match'][i])} — {names[act]}")
+            if tr.get("total"):
+                L, over = tr["total"]
+                side, pp = ("ТБ", over) if over >= 0.5 else ("ТМ", 1 - over)
+                hit = (r1 + r2 > L) == (side == "ТБ")
+                lines.append(f"{'✅' if hit else '❌'} Тотал: прогноз {side} {L:g} ({pct(pp)}) — забили {r1 + r2}")
+        else:
+            a, b = m["s1"], m["s2"]
+            if max(a, b) < self.tn_need(m):
+                return          # матч не доигран (снятие/линия пропала) — итог не считаем
+            lines.append(f"🏁 🎾 ИТОГ МАТЧА · {m['t1']} – {m['t2']}")
+            lines.append(f"Счёт по сетам {a}:{b}" + (f" ({' '.join(f'{x}-{y}' for x, y in m['parts'])})" if m["parts"] else ""))
+            if tr["n"]:
+                lines.append(f"Сеты: угадано {tr['ok']} из {tr['n']}")
+            if tr.get("match") is not None:
+                w = tr["match"]
+                fav, pf = (m["t1"], w) if w >= 0.5 else (m["t2"], 1 - w)
+                winner = m["t1"] if a > b else m["t2"]
+                lines.append(f"{'✅' if winner == fav else '❌'} Матч: прогноз {fav} {pct(pf)} — выиграл {winner}")
+            if tr.get("total") and len(m["parts"]) == a + b:
+                L, over = tr["total"]
+                G = sum(x + y for x, y in m["parts"])
+                side, pp = ("ТБ", over) if over >= 0.5 else ("ТМ", 1 - over)
+                hit = (G > L) == (side == "ТБ")
+                lines.append(f"{'✅' if hit else '❌'} Тотал геймов: прогноз {side} {L:g} ({pct(pp)}) — сыграно {G}")
+        self.tg.send("\n".join(lines), route=self.sport)
 
     def process(self, line):
         segs = self.segments(line)
@@ -2650,6 +2968,8 @@ class SportScanner:
             mid, prev = m["id"], self.last.get(m["id"])
             seen.add(mid)
             self.last[mid] = m
+            if not (m["fin"] and prev and prev.get("fin")):
+                self.ahead(m, prev)
             if not prev and self.sport == "hockey":
                 mg = missed_goal(self.db, mid, m, now)
                 if mg:
@@ -2757,12 +3077,17 @@ class SportScanner:
             self.hist.pop(mid, None)
             if self.sport == "hockey" and gone:
                 self.gone[mid] = (now, gone)
+            elif gone and AHEAD_ONLY:
+                self.ahead_final(gone)
         # рассчитываем ставки, только если матч пропал из live больше чем на 10 минут (не мигание линии)
         for mid in list(self.gone):
             if mid in seen:
                 self.gone.pop(mid)
             elif now - self.gone[mid][0] > 600:
-                self.hk_settle(mid, self.gone.pop(mid)[1])
+                gm = self.gone.pop(mid)[1]
+                if AHEAD_ONLY:
+                    self.ahead_final(gm)
+                self.hk_settle(mid, gm)
                 self.reg.pop(mid, None)
                 self.anchor.pop(mid, None)
         self.db.commit()
@@ -2792,6 +3117,7 @@ class Scanner:
         self.cool = {}
         self.goal_ts = {}   # id -> время последнего гола
         self.alerts = {}    # id -> (время сигнала «БУДЕТ ГОЛ», голов тогда, заголовок, минута)
+        self.track, self.ah_sent, self.ht_score = {}, set(), {}     # прогноз наперёд и итог по нему
         self.hl_seen = {}
         self.gm = GoalModel(db)
         self.fc_sent = set()     # (id, этап) — прогнозы, которые уже отправили
@@ -2959,6 +3285,11 @@ class Scanner:
                 except Exception:
                     m["pr"] = None
             self.last[mid] = m
+            if AHEAD_ONLY:
+                try:
+                    self.ahead(m, prev)
+                except Exception as e:
+                    emit(f"{C['y']}⚠️ ⚽ прогноз наперёд: {e}{C['x']}")
 
             # --- УДАЛЕНИЕ: кэфы после красной — с чистого листа ---
             if prev and m["rc"] != prev.get("rc", "") and m["rc"]:
@@ -3149,7 +3480,90 @@ class Scanner:
                             f"EV +{ev:.0f}% · ставка {stake} ({stake / BANK * 100:.1f}% банка)\n"
                             f"Брать, только если кэф не ниже {round((1 + EV_MIN / 100) / p, 2)}", f"{sel}{line}")
 
+    def ahead(self, m, prev):
+        """Футбол наперёд: в начале матча — 2-й тайм, исход и тотал; в начале 2-го тайма — исход и тотал."""
+        mid, minute = m["id"], m["minute"]
+        if minute is None:
+            return
+        if prev and prev.get("minute") is not None and prev["minute"] < 46 <= minute:
+            self.ht_score[mid] = (prev["s1"], prev["s2"])
+        if minute <= 5 and (prev is None or prev.get("minute") is None or prev["minute"] <= 5) and m["s1"] + m["s2"] == 0:
+            stage = 1
+        elif 46 <= minute <= 50 and mid in self.ht_score:
+            stage = 2
+        else:
+            return
+        pr = m.get("pr")
+        if (mid, stage) in self.ah_sent or not pr:
+            return
+        self.ah_sent.add((mid, stage))
+        lam, share = pr["lam"], pr["share"]
+        names = (m["t1"], "ничья", m["t2"])
+        lines, half = [], None
+        if stage == 1:
+            l2 = lam * 0.55                    # во 2-м тайме забивают чуть больше половины голов
+            o = outcome(0, 0, l2 * share, l2 * (1 - share))
+            o15 = p_at_least(2, l2)
+            i, nm = pick3(o, names)
+            half = (o, o15)
+            lines.append(f"2-й тайм: {m['t1']} {pct(o[0])} · ничья {pct(o[1])} · {m['t2']} {pct(o[2])} → {nm}; "
+                         f"голов больше 1.5 — {pct(o15)}")
+        om = outcome(m["s1"], m["s2"], lam * share, lam * (1 - share))
+        lines.append(f"Исход матча: {m['t1']} {pct(om[0])} · ничья {pct(om[1])} · {m['t2']} {pct(om[2])}")
+        tot = None
+        over = p_over_line(m["tline"], m["s1"] + m["s2"], lam)
+        if over is not None:
+            if m["tover"] and m["tunder"]:
+                mk = (1 / m["tover"]) / (1 / m["tover"] + 1 / m["tunder"])
+                over = 0.35 * over + 0.65 * mk
+            tot = (float(m["tline"]), over)
+            lines.append(f"Тотал матча: ждём ~{m['s1'] + m['s2'] + lam:.1f}; ТБ {float(m['tline']):g} — {pct(over)}, "
+                         f"ТМ — {pct(1 - over)}" + (f" (Фонбет ТБ {m['tover']} / ТМ {m['tunder']})" if m["tover"] else ""))
+        title = "Идёт 1-й тайм — прогноз наперёд:" if stage == 1 else "Начался 2-й тайм — прогноз до конца матча:"
+        head = f"{m['t1']} {m['s1']}:{m['s2']} {m['t2']}"
+        emit(f"{C['c']}{C['B']}[⚽ ПРОГНОЗ] {minute}'{C['x']} {head}\n      {title}")
+        if FORECASTS == "off":
+            return
+        self.tg.send(f"🔮 ⚽ ПРОГНОЗ · {minute}'\n{head}\n{m['league']}\n{title}\n" + "\n".join(lines), route="fb")
+        tr = self.track.setdefault(mid, {})
+        if half:
+            tr["half"] = half
+        tr["match"] = om
+        if tot:
+            tr["total"] = tot
+
+    def ahead_final(self, m):
+        mid = m["id"]
+        tr = self.track.pop(mid, None)
+        ht = self.ht_score.pop(mid, None)
+        if not tr or (m.get("minute") or 0) < 85:
+            return          # матч не доигран при нас — итог не считаем
+        f1, f2 = m["s1"], m["s2"]
+        names = (m["t1"], "ничья", m["t2"])
+        lines = [f"🏁 ⚽ ИТОГ МАТЧА · {m['t1']} {f1}:{f2} {m['t2']}"]
+        if tr.get("half") and ht:
+            o, o15 = tr["half"]
+            d1, d2 = f1 - ht[0], f2 - ht[1]
+            i, nm = pick3(o, names)
+            act = res3(d1 - d2)
+            side, pp = ("больше", o15) if o15 >= 0.5 else ("меньше", 1 - o15)
+            ok15 = (d1 + d2 >= 2) == (side == "больше")
+            lines.append(f"{'✅' if act == i else '❌'} 2-й тайм {d1}:{d2} — {names[act]}. Прогноз был: {nm} {pct(o[i])}")
+            lines.append(f"{'✅' if ok15 else '❌'} Голов во 2-м тайме: {d1 + d2} (прогноз: {side} 1.5 — {pct(pp)})")
+        if tr.get("match"):
+            i, nm = pick3(tr["match"], names)
+            act = res3(f1 - f2)
+            lines.append(f"{'✅' if act == i else '❌'} Исход: прогноз {nm} {pct(tr['match'][i])} — {names[act]}")
+        if tr.get("total"):
+            L, over = tr["total"]
+            side, pp = ("ТБ", over) if over >= 0.5 else ("ТМ", 1 - over)
+            hit = (f1 + f2 > L) == (side == "ТБ")
+            lines.append(f"{'✅' if hit else '❌'} Тотал: прогноз {side} {L:g} ({pct(pp)}) — забили {f1 + f2}")
+        self.tg.send("\n".join(lines), route="fb")
+
     def settle(self, m):
+        if AHEAD_ONLY:
+            self.ahead_final(m)
         rows = self.db.execute("SELECT rowid, market, sel, line, odd, stake FROM bets WHERE id=? AND result IS NULL",
                                (m["id"],)).fetchall()
         for rowid, market, sel, line, odd, stake in rows:
