@@ -246,6 +246,31 @@ def discover_hosts():
     return list(dict.fromkeys(h.rstrip("/") for h in hosts + FALLBACK_HOSTS))
 
 
+def result_html(text):
+    """Итоги прогнозов и ставок — заметно: плашка ЗАШЛО / НЕ ЗАШЛО сверху, жирный заголовок и решение."""
+    import html as _h
+    lines = text.splitlines()
+    if not lines:
+        return None
+    first = lines[0]
+    is_res = "ИТОГ" in first or (first[:1] in "✅❌" and "Решение было" in text)
+    if not is_res:
+        return None
+    if "ИТОГ МАТЧА" in first:
+        banner = "━━━━━ 🏁 ИТОГ МАТЧА ━━━━━"
+    elif first.startswith("✅"):
+        banner = "✅✅✅  ЗАШЛО  ✅✅✅"
+    elif first.startswith("❌"):
+        banner = "❌❌❌  НЕ ЗАШЛО  ❌❌❌"
+    else:
+        banner = "━━━━━ ИТОГ ━━━━━"
+    out = [f"<b>{_h.escape(banner)}</b>", f"<b>{_h.escape(first)}</b>"]
+    for x in lines[1:]:
+        e = _h.escape(x)
+        out.append(f"<b>{e}</b>" if x.startswith(("Решение", "Точность решений", "Правила")) else e)
+    return "\n".join(out)
+
+
 class _Log(deque):
     """Последние события для табло; на сервере (без табло) предупреждения ⚠️ ещё и печатаются в журнал."""
     def append(self, x):
@@ -623,7 +648,12 @@ class Telegram:
             for cid, msg in sends:
                 for attempt in range(3):
                     try:
-                        res = self.api("sendMessage", chat_id=cid, text=msg[:4000], disable_web_page_preview="true")
+                        html = result_html(msg) if attempt == 0 else None
+                        if html:
+                            res = self.api("sendMessage", chat_id=cid, text=html[:4000], parse_mode="HTML",
+                                           disable_web_page_preview="true")
+                        else:
+                            res = self.api("sendMessage", chat_id=cid, text=msg[:4000], disable_web_page_preview="true")
                         if not res.get("ok"):
                             raise RuntimeError(res.get("description"))
                         self.sent += 1
@@ -637,6 +667,8 @@ class Telegram:
                         self.err = f"{e.code} {desc}"
                         if e.code == 429:
                             time.sleep(5)
+                        elif e.code == 400 and attempt == 0 and "parse" in desc.lower():
+                            continue                    # разметка не понравилась Telegram — шлём обычным текстом
                         elif e.code in (400, 403):      # чат неверный/бот заблокирован — узнаем чат заново
                             if "chat not found" in desc or e.code == 403:
                                 chats = self.cfg.get("chats") or {}
