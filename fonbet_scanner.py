@@ -1598,8 +1598,12 @@ class SetHistory:
         self.h2h = {}       # (игрок, игрок) -> [побед 1-го, всего]
         self.n = 0
         self.elo, self.nsets = {}, {}
-        for risky, t1, t2, seq in db.execute("SELECT risky, t1, t2, seq FROM tt_hist ORDER BY ts"):
-            self._count(bool(risky), t1, t2, seq)
+        self.lpat = {}      # (лига, префикс A/B) -> [следующий взял A, всего] — у каждой лиги своя статистика
+        self.lbase = {}     # (лига, длина) -> [A, всего]
+        self.lfull = {}     # (лига, весь ход сетов 1/2) -> матчей
+        self.lfull_rel = {} # (лига, весь ход A/B) -> матчей
+        for risky, t1, t2, seq, league in db.execute("SELECT risky, t1, t2, seq, league FROM tt_hist ORDER BY ts"):
+            self._count(bool(risky), t1, t2, seq, league)
         self.cb_glob, self.cb_pl, self.cb_blown = {}, {}, {}
         for risky, player, opp, minp, won in db.execute("SELECT risky, player, opp, minp, won FROM tt_cb2"):
             self._cb(bool(risky), player, opp, minp, won)
@@ -1658,12 +1662,23 @@ class SetHistory:
         r1, r2 = self.elo.get(t1, 1500.0), self.elo.get(t2, 1500.0)
         return 1 / (1 + 10 ** ((r2 - r1) / 400)), n
 
-    def _count(self, risky, t1, t2, seq):
+    def _count(self, risky, t1, t2, seq, league=None):
         if len(seq) < 3:
             return
         self.n += 1
         self._elo(t1, t2, seq)
         rel = rel_seq(seq)
+        lg = league_key(league)
+        if lg:
+            self.lfull[(lg, seq)] = self.lfull.get((lg, seq), 0) + 1
+            self.lfull_rel[(lg, rel)] = self.lfull_rel.get((lg, rel), 0) + 1
+            for k in range(1, len(rel)):
+                c = self.lpat.setdefault((lg, rel[:k]), [0, 0])
+                c[0] += rel[k] == "A"
+                c[1] += 1
+                b = self.lbase.setdefault((lg, k), [0, 0])
+                b[0] += rel[k] == "A"
+                b[1] += 1
         for k in range(1, len(rel)):
             for key, nxt in (((risky, rel[:k]), rel[k]),):
                 c = self.pat.setdefault(key, [0, 0])
@@ -1694,7 +1709,7 @@ class SetHistory:
                               (t["id"], time.time(), league, int(risky), t["t1"], t["t2"], seq,
                                " ".join(f"{a}-{b}" for a, b in t["done"])))
         if cur.rowcount:
-            self._count(risky, t["t1"], t["t2"], seq)
+            self._count(risky, t["t1"], t["t2"], seq, league)
 
     def adjust(self, t, risky):
         """Поправка к шансу 1-го игрока взять текущий сет + объяснения (по закономерностям базы)."""
@@ -1703,9 +1718,19 @@ class SetHistory:
             return 0.0, []
         adj, why = 0.0, []
         rel = rel_seq(seq)
-        c, b = self.pat.get((risky, rel)), self.base.get((risky, len(rel)))
-        if c and b and c[1] >= TT_HIST_MIN and b[1]:
-            rate, usual = c[0] / c[1], b[0] / b[1]
+        lg = league_key(t.get("league"))
+        lc, lb = self.lpat.get((lg, rel)), self.lbase.get((lg, len(rel)))
+        where = "в базе"
+        maxadj = TT_HIST_MAX_ADJ
+        if lc and lb and lc[1] >= TT_LEAGUE_MIN and lb[1]:
+            c, b, where = lc, lb, f"в лиге «{lg}»"          # своя лига — своя статистика
+            if lc[1] >= TT_LEAGUE_STRONG:
+                maxadj = TT_LEAGUE_MAX_ADJ
+        else:
+            c, b = self.pat.get((risky, rel)), self.base.get((risky, len(rel)))
+        inlg = where != "в базе"
+        if c and b and c[1] >= (TT_LEAGUE_MIN if inlg else TT_HIST_MIN) and b[1]:
+            rate, usual = c[0] / c[1], (0.5 if inlg else b[0] / b[1])   # в лиге — против «50 на 50»
             w = c[1] / (c[1] + TT_HIST_K)
             d = (rate - usual) * w * (1 if seq[0] == "1" else -1)
             adj += d
@@ -1714,7 +1739,7 @@ class SetHistory:
             pn = pattern_name(rel)
             sur = lambda n: str(n).split()[0]
             why.append(f"ход сетов {'-'.join(sur(t['t1']) if x == '1' else sur(t['t2']) for x in seq)}"
-                       f"{' (' + pn + ')' if pn else ''}: в базе {c[1]} таких матчей, следующий сет брал "
+                       f"{' (' + pn + ')' if pn else ''}: {where} {c[1]} таких матчей, следующий сет брал "
                        f"{who} в {pct(rate)} (обычно {pct(usual)}), {other} — в {pct(1 - rate)}")
         last = seq[-1]
         for name, me, sign in ((t["t1"], "1", 1), (t["t2"], "2", -1)):
@@ -1734,7 +1759,62 @@ class SetHistory:
         if h and h[1] >= 5:      # 1–4 встречи — шум, не показываем
             first = tuple(sorted((t["t1"], t["t2"])))[0]
             why.append(f"личные встречи в базе: {first} выиграл {h[0]} из {h[1]}")
-        return max(-TT_HIST_MAX_ADJ, min(TT_HIST_MAX_ADJ, adj)), why
+        return max(-maxadj, min(maxadj, adj)), why
+
+    def ladder(self, t):
+        """Лесенка: после такого же хода сетов в этой лиге — кто брал следующий (для строки в прогнозе)."""
+        seq = "".join("1" if a > b else "2" for a, b in t["done"])
+        if not seq:
+            return None
+        rel = rel_seq(seq)
+        lg = league_key(t.get("league"))
+        c = self.lpat.get((lg, rel))
+        if not c or c[1] < TT_LEAGUE_MIN:
+            return None
+        rate = c[0] / c[1]
+        nxt = seq[0] if rate >= 0.5 else ("2" if seq[0] == "1" else "1")
+        who = t["t1"] if nxt == "1" else t["t2"]
+        sur = lambda n: str(n).split()[0]
+        path = " ".join("П1" if x == "1" else "П2" for x in seq)
+        return f"🪜 Лесенка «{lg}»: после {path} → следующий брал {'П1' if nxt == '1' else 'П2'} ({sur(who)}) в {pct(max(rate, 1 - rate))} ({c[1]} матчей)"
+
+    def ladder_report(self, top=6):
+        """По каждой лиге: самые частые полные лесенки и куда идёт следующий сет после каждого начала."""
+        leagues = {}
+        for (lg, seq), n in self.lfull.items():
+            leagues.setdefault(lg, []).append((n, seq))
+        out = []
+        for lg, rows in sorted(leagues.items(), key=lambda x: -sum(n for n, _ in x[1])):
+            tot = sum(n for n, _ in rows)
+            if tot < TT_LEAGUE_MIN:
+                continue
+            out.append(f"\n🏓 {lg} — {tot} матчей")
+            out.append("  частые лесенки: " + " · ".join(
+                f"{' '.join('П1' if c == '1' else 'П2' for c in seq)} {n / tot:.0%}" for n, seq in sorted(rows, reverse=True)[:top]))
+            nx = []
+            for (l2, pre), (a, n) in self.lpat.items():
+                if l2 == lg and n >= TT_LEAGUE_MIN and len(pre) >= 2:
+                    r = a / n
+                    if abs(r - 0.5) >= 0.12:
+                        nx.append((abs(r - 0.5), f"{'-'.join(pre)} → {'A' if r >= 0.5 else 'B'} {max(r, 1 - r):.0%} ({n})"))
+            if nx:
+                out.append("  сильные продолжения (A — взявший 1-й сет): " + " · ".join(x for _, x in sorted(nx, reverse=True)[:top]))
+        return ("🪜 ЛЕСЕНКИ СЕТОВ ПО ЛИГАМ" + "".join("\n" + x for x in out)) if out else \
+            f"Лесенки: пока мало матчей в базе (нужно от {TT_LEAGUE_MIN} в лиге)."
+
+
+TT_LEAGUE_MIN = 20       # своя статистика лиги — от стольких матчей с таким же ходом сетов
+TT_LEAGUE_STRONG = 60    # от стольких — лесенке лиги можно сильнее сдвигать шанс
+TT_LEAGUE_MAX_ADJ = 0.25
+
+
+def league_key(league):
+    """Лига как отдельный турнир: «Лига Про. Москва», «А4», «Setka Cup»… — без пола/даты в конце."""
+    if not league:
+        return ""
+    s = re.sub(r"\s+", " ", str(league)).strip()
+    s = re.sub(r"\.?\s*(мужчины|женщины|men|women)\s*$", "", s, flags=re.I)
+    return s[:60]
 
 
 def tt_set_points(a, b, p, cap=60):
@@ -2614,7 +2694,7 @@ class TTScanner:
         d = decide([cand], t["risky"], self.db)
         if not d:
             return
-        odd = f" @ {d['odd']}" if d.get("odd") else (odd_hint(d["p"]) if d["lvl"] != "ПРОПУСК" else "")
+        odd = f" @ {d['odd']}" if d.get("odd") else (odd_hint(d["p"], d["key"]) if d["lvl"] != "ПРОПУСК" else "")
         text = (f"{self.short_head(t)}\n🔄 {nxt}-й сет (уточнено по ходу {t['cur_no']}-го, {a}:{b}): "
                 f"{d['label'].split(' — ', 1)[-1]} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
         if d["lvl"] != "ПРОПУСК":
@@ -2678,7 +2758,7 @@ class TTScanner:
                 for d in decs:
                     odd = f" @ {d['odd']}" if d.get("odd") else ""
                     if not d.get("odd") and d["lvl"] != "ПРОПУСК":
-                        odd = odd_hint(d["p"])      # кэфа ещё нет — в каком диапазоне брать
+                        odd = odd_hint(d["p"], d["key"])      # кэфа ещё нет — в каком диапазоне брать
                     isdog = d["label"].startswith("🐶")
                     if d["key"][0] == "set":
                         k, sd = d["key"][1], d["key"][2]
@@ -2727,11 +2807,14 @@ class TTScanner:
                 if act0:
                     b = act0[0]
                     rows.insert(0, "👉 СТАВКА: " + b["label"].replace("🐶 ", "").replace("тотал очков ", "Тотал ")
-                                + (f" @ {b['odd']}" if b.get("odd") else odd_hint(b["p"]))
+                                + (f" @ {b['odd']}" if b.get("odd") else odd_hint(b["p"], b["key"]))
                                 + (" — андердог, против рынка" if b["label"].startswith("🐶") else "")
                                 + f" ({DEC_ICON[b['lvl']]}) · ставка {max(1, round(BANK * 0.01))} (1% банка)")
                 if vl:
                     rows += ["Варианты:"] + vl
+                lad = self.hist.ladder(t)
+                if lad:
+                    rows.append(lad)
                 text = (f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, идёт {t['cur_no']}-й"
                         + (" · ⚠️ договорные" if t["risky"] else "") + "\n" + "\n".join(rows))
                 sline, sgo = streak_state(self.db)
@@ -3269,30 +3352,37 @@ def tot2(label, line, pover, o_over, o_under, raw=None):
     return pick2(fav, dog)
 
 
-def odd_from(p):
-    """С какого кэфа брать: не ниже 1.60 и не ниже справедливого + 5%."""
+DEC_ODD_MIN_SET = 1.30    # победа в сете — кэф от 1.30
+
+
+def odd_min(key=None, label=""):
+    return DEC_ODD_MIN_SET if (key and key[0] == "set") or (label and mkt_type(label) == "сет") else DEC_ODD_MIN
+
+
+def odd_from(p, key=None):
+    """С какого кэфа брать: не ниже минимума рынка и не ниже справедливого + 5%."""
     if DEC_CONTRA:
         return max(CONTRA_ODD, 1 / max(0.05, p - CONTRA_CARE))
     if DEC_CLASSIC:
         return max(DEC_C_ODD_FLOOR, 1 / p)
-    return max(DEC_ODD_MIN, DEC_VALUE / p)
+    return max(odd_min(key), DEC_VALUE / p)
 
 
-def odd_hint(p):
-    return f" · брать от {odd_from(p):.2f}"
+def odd_hint(p, key=None):
+    return f" · брать от {odd_from(p, key):.2f}"
 
 
 def DEC_DOG_EV():
     return DOG_EV
 
 
-def qual(p, odd):
+def qual(p, odd, label=""):
     """Подходящая ставка по текущему режиму (для статистики рынков и сравнения видов спорта)."""
     if not (odd and p):
         return False
     if DEC_CONTRA:
         return odd >= CONTRA_ODD and p - 1 / odd >= CONTRA_CARE
-    return odd >= DEC_ODD_MIN and p * odd >= DEC_VALUE
+    return odd >= odd_min(label=label) and p * odd >= DEC_VALUE
 
 
 def qual_name():
@@ -3392,10 +3482,10 @@ def _dec_one(cands, risky, rule):
         if risky and lvl == "БРАТЬ":
             lvl, why = "ОСТОРОЖНО", "лига с риском договорных"
         if lvl != "ПРОПУСК":
-            if odd and odd < DEC_ODD_MIN:
-                lvl, why = "ПРОПУСК", f"кэф {odd} ниже {DEC_ODD_MIN:.2f}"
-            elif odd and odd < odd_from(p):
-                lvl, why = "ПРОПУСК", f"не value: кэф {odd}, а брать от {odd_from(p):.2f} (справедливый {1 / p:.2f})"
+            if odd and odd < odd_min(key):
+                lvl, why = "ПРОПУСК", f"кэф {odd} ниже {odd_min(key):.2f}"
+            elif odd and odd < odd_from(p, key):
+                lvl, why = "ПРОПУСК", f"не value: кэф {odd}, а брать от {odd_from(p, key):.2f} (справедливый {1 / p:.2f})"
         d = {"lvl": lvl, "label": label, "p": p, "key": key, "risky": risky, "odd": odd, "ev": ev, "why": why,
              "rule": rule, "raw": raw}
         if rule == "ev":
@@ -3516,11 +3606,11 @@ def compare_report():
             continue
         act = [r for r in rows if r[0] != "ПРОПУСК"]
         hit = sum(r[4] for r in act) / len(act) if act else None
-        val = [(o, k) for _, _, p, o, k in rows if qual(p, o)]
+        val = [(o, k) for _, lb, p, o, k in rows if qual(p, o, lb)]
         n, w, roi, se = _roi(val)
         mk = {}
         for _, lb, p, o, k in rows:
-            if qual(p, o):
+            if qual(p, o, lb):
                 mk.setdefault(mkt_type(lb), []).append((o, k))
         res.append((title, len(rows), len(act), hit, n, w, roi, se,
                     {t: _roi(v) for t, v in mk.items() if len(v) >= 10}))
@@ -3840,7 +3930,7 @@ def mkt_stats(db):
     except sqlite3.Error:
         rows = []
     for label, p, odd, ok in rows:
-        if not qual(p, odd):
+        if not qual(p, odd, label):
             continue
         r = res.setdefault(mkt_type(label), [0, 0, 0.0, 0.0])
         if r[0] >= MKT_WIN:
@@ -5456,6 +5546,8 @@ def bot_answer(text, sc, tt):
     ans = pick_best(text, dbs)
     if ans:
         return ans
+    if q in ("лесенки", "лесенка", "ladders", "ladder"):
+        return tt.hist.ladder_report() if getattr(tt, "hist", None) else "Настольный теннис выключен."
     if q in ("сравнение", "сравни", "compare", "спорт"):
         return compare_report()
     if q in ("кэфы", "кэф", "коэффициенты", "odds"):
@@ -6497,7 +6589,7 @@ if __name__ == "__main__":
         BOARD = False
         C = {k: "" for k in C}
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "tg": tg_check, "compare": lambda: print(compare_report()),
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "tg": tg_check, "compare": lambda: print(compare_report()), "ladders": lambda: print(SetHistory(db_open("tt")).ladder_report()),
          "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check, "api": api_check, "daily": daily_cmd}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
