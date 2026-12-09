@@ -2221,7 +2221,7 @@ class TTScanner:
             st = "начало " + (datetime.fromtimestamp(t["start"]).strftime("%H:%M") if t.get("start") else "скоро")
         return f"🏓 {t['t1']} – {t['t2']} · {st}" + (" · ⚠️ договорные" if t["risky"] else "")
 
-    def send(self, t, kind, text, key, top="", short=False):
+    def send(self, t, kind, text, key, top="", short=False, quiet=False):
         if time.time() - self.cool.get(key, 0) < COOLDOWN:
             return False
         self.cool[key] = time.time()
@@ -2236,7 +2236,7 @@ class TTScanner:
         if kind == "VALUE":
             g = "ТТ Матч" if key[1] in ("ТТ Матч", "pre-value") else "ТТ Тотал" if key[1] == "total" else "ТТ Сет"
             mute = self.learn.muted(g)
-        if (TT_TG_KINDS is None or kind in TT_TG_KINDS) and not mute:
+        if (TT_TG_KINDS is None or kind in TT_TG_KINDS) and not mute and not quiet:
             hot = kind in HOT or key[-1] == "hot"
             if kind == "ПРОГНОЗ" and (FORECASTS == "off" or (FORECASTS == "hot" and not hot)):
                 pass
@@ -2617,7 +2617,9 @@ class TTScanner:
         odd = f" @ {d['odd']}" if d.get("odd") else (f" · брать от {1.05 / d['p']:.2f}" if d["lvl"] != "ПРОПУСК" else "")
         text = (f"{self.short_head(t)}\n🔄 {nxt}-й сет (уточнено по ходу {t['cur_no']}-го, {a}:{b}): "
                 f"{d['label'].split(' — ', 1)[-1]} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
-        if self.send(t, "ПРОГНОЗ", text, (t["id"], "late", nxt, "hot"), short=True):
+        if d["lvl"] != "ПРОПУСК":
+            tr["act"] = True
+        if self.send(t, "ПРОГНОЗ", text, (t["id"], "late", nxt, "hot"), short=True, quiet=is_quiet(d)):
             tr["sets"][nxt] = q
             tr["dec"] = [x for x in tr.get("dec", []) if tuple(x.get("key", ()))[:2] != ("set", nxt)] + [d]
 
@@ -2693,9 +2695,11 @@ class TTScanner:
                 else:
                     extra = []
             if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""), top=dec_head(dec),
-                         short=short) \
+                         short=short, quiet=is_quiet(dec)) \
                     and TT_TG_KINDS is not None and "ПРОГНОЗ" in TT_TG_KINDS and FORECASTS != "off":
                 tr = self.track.setdefault(t["id"], {"sets": {}, "n": 0, "ok": 0})
+                if not is_quiet(dec):
+                    tr["act"] = True
                 if dec:
                     tr.setdefault("dec", []).append(dec)
                 if short:
@@ -2939,7 +2943,7 @@ class TTScanner:
         tr = self.track.get(t["id"])
         if not tr:
             return
-        dl = dec_report(self.db, tr, {"set": {j: (1 if x > y else 2) for j, (x, y) in enumerate(t["done"], start=1)}})
+        dl = act_dl(dec_report(self.db, tr, {"set": {j: (1 if x > y else 2) for j, (x, y) in enumerate(t["done"], start=1)}}))
         if i not in tr["sets"]:
             if dl:
                 self.tg.send(f"🏓 ИТОГ · {i}-й сет {a}:{b}\n{t['t1']} – {t['t2']}\n" + "\n".join(dl), route="tt")
@@ -2951,6 +2955,8 @@ class TTScanner:
         tr["n"] += 1
         tr["ok"] += ok
         tr.setdefault("log", []).append(f"{'✅' if ok else '❌'} {i}-й сет {a}:{b} — {winner} (прогноз {fav} {pct(pf)})")
+        if QUIET_SKIP and not dl:
+            return              # по этому сету было только ⚪ — итог посчитан молча
         self.tg.send(f"{'✅' if ok else '❌'} 🏓 ИТОГ ПРОГНОЗА · {i}-й сет\n{t['t1']} – {t['t2']}\n"
                      f"Сет {a}:{b} — взял {winner}. Прогноз был: {fav} {pct(pf)}" + "".join("\n" + x for x in dl), route="tt")
 
@@ -2979,7 +2985,9 @@ class TTScanner:
             lines.append(f"{'✅' if winner == fav else '❌'} Матч: прогноз {fav} {pct(pf)} — выиграл {winner}")
         facts = {"final": True, "set": {j: (1 if x > y else 2) for j, (x, y) in enumerate(t["done"], start=1)},
                  "match": 1 if t["s1"] > t["s2"] else 2, "tot": pts if len(t["done"]) == t["s1"] + t["s2"] else None}
-        dl = dec_report(self.db, tr, facts)
+        dl = act_dl(dec_report(self.db, tr, facts))
+        if QUIET_SKIP and not tr.get("act"):
+            return              # по матчу были только ⚪ ПРОПУСК — итог посчитан молча
         if dl:
             lines += ["Решения по этому матчу:"] + dl
         lines += dec_summary(self.db)
@@ -3514,6 +3522,18 @@ def decide(cands, risky=False):
     return d
 
 
+QUIET_SKIP = True      # ⚪ ПРОПУСК не шлём в Telegram: считаем и учимся молча
+
+
+def is_quiet(dec):
+    return QUIET_SKIP and (not dec or dec.get("lvl") == "ПРОПУСК")
+
+
+def act_dl(dl):
+    """Строки итогов без ⚪ ПРОПУСК (они считаются в статистике, но в чат не идут)."""
+    return [x for x in dl if not (QUIET_SKIP and "⚪" in x.split("→")[0])]
+
+
 def dec_head(d):
     if not d:
         return ""
@@ -3877,7 +3897,7 @@ class SportScanner:
         m["minute"] = (hockey_minute(misc, parts) if live else 0) if self.sport == "hockey" else None
         return m
 
-    def send(self, m, kind, text, key, hot=False, top=""):
+    def send(self, m, kind, text, key, hot=False, top="", quiet=False):
         if time.time() - self.cool.get(key, 0) < COOLDOWN:
             return
         self.cool[key] = time.time()
@@ -3891,7 +3911,7 @@ class SportScanner:
             + (f" · ТБ{m['tline']} {m['tover']} / ТМ {m['tunder']}" if m["tline"] else "")
         if kind == "VALUE" and not top:
             top = "🟢 БРАТЬ"
-        if not AHEAD_ONLY or kind in ("ПРОГНОЗ", "VALUE"):
+        if (not AHEAD_ONLY or kind in ("ПРОГНОЗ", "VALUE")) and not quiet:
             self.tg.send((f"{top}\n" if top else "") + f"{'🔥 ВАЖНО · ' if hot else ''}{self.icon} {kind}{when}\n{head}\n{m['league']}\n{text}{odds}",
                          route=self.sport)
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
@@ -3971,8 +3991,9 @@ class SportScanner:
                 tr.setdefault("log", []).append(f"{'✅' if winner == fav else '❌'} {k}-й сет{g} — {winner} "
                                                 f"(прогноз {fav} {pct(pf)})")
                 tr.setdefault("setw", {})[k] = 1 if won1 else 2
-                dl = dec_report(self.db, tr, {"set": tr["setw"]})
-                self.tg.send(f"{'✅' if winner == fav else '❌'} 🎾 ИТОГ ПРОГНОЗА · {k}-й сет\n{m['t1']} – {m['t2']}\n"
+                dl = act_dl(dec_report(self.db, tr, {"set": tr["setw"]}))
+                if not (QUIET_SKIP and not dl):
+                  self.tg.send(f"{'✅' if winner == fav else '❌'} 🎾 ИТОГ ПРОГНОЗА · {k}-й сет\n{m['t1']} – {m['t2']}\n"
                              f"Сет{g} — взял {winner}. Прогноз был: {fav} {pct(pf)}" + "".join("\n" + x for x in dl),
                              route=self.sport)
             else:
@@ -4029,10 +4050,12 @@ class SportScanner:
                           m["tover"] if side == "ТБ" else m["tunder"]))
         dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)))
         self.send(m, "ПРОГНОЗ", f"Идёт {stage}-й сет — прогноз наперёд:\n" + "\n".join(lines),
-                  (mid, "ahead", stage), hot=False, top=dec_head(dec))
+                  (mid, "ahead", stage), hot=False, top=dec_head(dec), quiet=is_quiet(dec))
         if FORECASTS == "off":
             return
         tr = self.track.setdefault(mid, {"sets": {}, "n": 0, "ok": 0})
+        if not is_quiet(dec):
+            tr["act"] = True
         if dec:
             tr.setdefault("dec", []).append(dec)
         for k, (pl, w) in fut.items():
@@ -4135,10 +4158,12 @@ class SportScanner:
             cands.append((f"тотал матча {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
                           m["tover"] if side == "ТБ" else m["tunder"]))
         dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)))
-        self.send(m, "ПРОГНОЗ", title + "\n" + "\n".join(lines), (mid, "ahead", per), top=dec_head(dec))
+        self.send(m, "ПРОГНОЗ", title + "\n" + "\n".join(lines), (mid, "ahead", per), top=dec_head(dec), quiet=is_quiet(dec))
         if FORECASTS == "off":
             return
         tr = self.track.setdefault(mid, {"per": {}, "n": 0, "ok": 0})
+        if not is_quiet(dec):
+            tr["act"] = True
         if dec:
             tr.setdefault("dec", []).append(dec)
         tr["per"].update(per_fc)
@@ -4158,7 +4183,9 @@ class SportScanner:
         tr.setdefault("log", []).append(f"{'✅' if ok else '❌'} {k}-й период {d1}:{d2} — {names[act]} (прогноз {nm} {pct(o[i])}); "
                                         f"{'✅' if ok15 else '❌'} шайб {d1 + d2} ({side} 1.5)")
         tr.setdefault("perres", {})[k] = (d1, d2)
-        dl = dec_report(self.db, tr, {"per": tr["perres"]})
+        dl = act_dl(dec_report(self.db, tr, {"per": tr["perres"]}))
+        if QUIET_SKIP and not dl:
+            return
         self.tg.send(f"{'✅' if ok else '❌'} 🏒 ИТОГ ПРОГНОЗА · {k}-й период\n{m['t1']} – {m['t2']}\n"
                      f"Период {d1}:{d2} — {names[act]}. Прогноз был: {nm} {pct(o[i])}\n"
                      f"{'✅' if ok15 else '❌'} Шайб в периоде: {d1 + d2} (прогноз: {side} 1.5 — {pct(pp)})"
@@ -4196,7 +4223,7 @@ class SportScanner:
                     i, nm = pick3(tr[key], names)
                     lines.append(f"{'✅' if act == i else '❌'} {label} (осн. время): {nm} {pct(tr[key][i])} — {names[act]}")
                     src_stat(self.db, {"vd": "Вердикт", "mk": "Рынок"}[key], act == i)
-            dl = dec_report(self.db, tr, {"final": True, "per": tr.get("perres") or {}, "m3": act, "tot": r1 + r2})
+            dl = act_dl(dec_report(self.db, tr, {"final": True, "per": tr.get("perres") or {}, "m3": act, "tot": r1 + r2}))
             if dl:
                 lines += ["Решения по этому матчу:"] + dl
             lines += dec_summary(self.db)
@@ -4221,10 +4248,12 @@ class SportScanner:
             setw = dict(tr.get("setw") or {})
             for j, (x, y) in enumerate(m["parts"][:a + b], start=1):
                 setw.setdefault(j, 1 if x > y else 2)
-            dl = dec_report(self.db, tr, {"final": True, "set": setw, "match": 1 if a > b else 2, "tot": G})
+            dl = act_dl(dec_report(self.db, tr, {"final": True, "set": setw, "match": 1 if a > b else 2, "tot": G}))
             if dl:
                 lines += ["Решения по этому матчу:"] + dl
             lines += dec_summary(self.db)
+        if QUIET_SKIP and not tr.get("act"):
+            return              # только ⚪ ПРОПУСК — итог посчитан молча
         self.tg.send("\n".join(lines), route=self.sport)
 
     def process(self, line):
@@ -4462,8 +4491,9 @@ class Scanner:
         why = [ln[len("Почему: "):] for ln in text.splitlines() if ln.startswith("Почему: ")]
         lvl = "БРАТЬ" if p10 >= 0.45 else "ОСТОРОЖНО" if p10 >= 0.35 else "ПРОПУСК"
         dec = {"lvl": lvl, "label": "гол в ближайшие 10 мин", "p": p10, "key": ("goal10",)}
-        self.tg.send(dec_head(dec) + f"\n⚽ БУДЕТ ГОЛ · {m['minute']}'\n{head}\n{m['league']}\n"
-                     f"Гол в ближайшие 10 мин: {pct(p10)}" + (f"\n{why[0]}" if why else ""), route="fb")
+        if not is_quiet(dec):
+            self.tg.send(dec_head(dec) + f"\n⚽ БУДЕТ ГОЛ · {m['minute']}'\n{head}\n{m['league']}\n"
+                         f"Гол в ближайшие 10 мин: {pct(p10)}" + (f"\n{why[0]}" if why else ""), route="fb")
         self.alerts[m["id"]] = (now, m["s1"] + m["s2"], head, m["minute"], dec)
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (now, m["id"], "ГОЛ НАЗРЕВАЕТ", side, m["minute"], m["s1"], m["s2"], text))
@@ -4476,12 +4506,14 @@ class Scanner:
         if m["s1"] + m["s2"] > goals:
             self.alerts.pop(m["id"])
             dl = dec_report(self.db, {"dec": [dec]}, {"goal10": True}, "Решение было")
-            self.tg.send(f"✅ ГОЛ через {max(1, round((now - ts) / 60))} мин · {m['t1']} {m['s1']}:{m['s2']} {m['t2']}\n"
+            if not is_quiet(dec):
+              self.tg.send(f"✅ ГОЛ через {max(1, round((now - ts) / 60))} мин · {m['t1']} {m['s1']}:{m['s2']} {m['t2']}\n"
                          + "\n".join(dl), route="fb")
         elif now - ts > 600:
             self.alerts.pop(m["id"])
             dl = dec_report(self.db, {"dec": [dec]}, {"goal10": False}, "Решение было")
-            self.tg.send(f"❌ За 10 мин гола нет · {head} (сигнал на {minute}')\n" + "\n".join(dl), route="fb")
+            if not is_quiet(dec):
+              self.tg.send(f"❌ За 10 мин гола нет · {head} (сигнал на {minute}')\n" + "\n".join(dl), route="fb")
 
     def fc_send(self, m, stage, title, hot=False):
         if FB_GOALS_ONLY:
@@ -4842,9 +4874,12 @@ class Scanner:
             cands.append((f"тотал {side} {tot[0]:g}", max(tot[1], 1 - tot[1]), 2, ("tot", tot[0], side),
                           m["tover"] if side == "ТБ" else m["tunder"]))
         dec = decide(calib_cands(self.db, dec_once(self.track.get(mid), cands)))
-        self.tg.send((dec_head(dec) + "\n" if dec else "") +
-                     f"🔮 ⚽ ПРОГНОЗ · {minute}'\n{head}\n{m['league']}\n{title}\n" + "\n".join(lines), route="fb")
+        if not is_quiet(dec):
+            self.tg.send((dec_head(dec) + "\n" if dec else "") +
+                         f"🔮 ⚽ ПРОГНОЗ · {minute}'\n{head}\n{m['league']}\n{title}\n" + "\n".join(lines), route="fb")
         tr = self.track.setdefault(mid, {})
+        if not is_quiet(dec):
+            tr["act"] = True
         tr.setdefault("t0", time.time())
         if stage == 1:
             tr["st1"] = True
@@ -4910,7 +4945,9 @@ class Scanner:
         facts = {"final": True, "m3": act, "tot": f1 + f2}
         if ht:
             facts["h2"] = (f1 - ht[0], f2 - ht[1])
-        dl = dec_report(self.db, tr, facts)
+        dl = act_dl(dec_report(self.db, tr, facts))
+        if QUIET_SKIP and not tr.get("act"):
+            return              # только ⚪ ПРОПУСК — итог посчитан молча
         if dl:
             lines += ["Решения по этому матчу:"] + dl
         lines += dec_summary(self.db)
@@ -5248,10 +5285,11 @@ class CyberScanner:
         text = (f"🎮 {m['t1']} – {m['t2']} · {m['s1']}:{m['s2']}, {when} ({dur:g} мин)\n"
                 f"ждём голов ~{pr['mean']:.1f}\n" + "\n".join(rows))
         emit(f"[🎮 ПРОГНОЗ] {text}")
-        self.tg.send(text, route="cyber")
+        if not all(is_quiet(d) for d in decs):
+            self.tg.send(text, route="cyber")
         tr = self.track.setdefault(m["id"], {"dec": [], "t": f"{m['t1']} – {m['t2']}"})
         keys = {tuple(x["key"]) for x in tr["dec"]}
-        tr["dec"] += [d for d in decs if d["lvl"] != "ПРОПУСК" and tuple(d["key"]) not in keys]
+        tr["dec"] += [d for d in decs if tuple(d["key"]) not in keys]
 
     def finish(self, m):
         dur = self.dur_of(m)
@@ -5287,7 +5325,8 @@ class CyberScanner:
             alt = d.get("alt")
             if alt and ok(alt["key"]) is not None:
                 dec_roi_add(self.db, alt.get("rule", "ev"), alt, ok(alt["key"]))
-            lines.append(f"Решение было: {dec_head(d)} → {'✅ зашло' if y else '❌ не зашло'}")
+            if not is_quiet(d):
+                lines.append(f"Решение было: {dec_head(d)} → {'✅ зашло' if y else '❌ не зашло'}")
         if not lines:
             return
         good = all("✅" in x for x in lines)
