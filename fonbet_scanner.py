@@ -2786,11 +2786,12 @@ DEC_ICON = {"БРАТЬ": "🟢 БРАТЬ", "ОСТОРОЖНО": "🟡 ОСТ�
 
 DEC_EV_TAKE = 3.0        # 🟢 БРАТЬ — только если кэф даёт хотя бы +3% к справедливому
 LVL_RANK = {"БРАТЬ": 2, "ОСТОРОЖНО": 1, "ПРОПУСК": 0}
+DEC_RULE = "ev"          # какое правило в заголовке: "ev" (по выгоде кэфа) или "p" (только по вероятности)
+DEC_RULE_MIN = 60        # переключаться не раньше, чем у обоих правил наберётся столько сыгравших ставок
+DEC_RULE_NAME = {"ev": "по выгоде кэфа", "p": "по вероятности"}
 
 
-def decide(cands, risky=False):
-    """Одно решение на сообщение. Высокий шанс сам по себе — не повод брать: 67% при кэфе 1.4 — это ноль.
-    cands: [(подпись, вероятность, исходов 2/3, ключ для проверки[, кэф Фонбета на этот выбор])]."""
+def _dec_one(cands, risky, rule):
     best = None
     for c in cands:
         if not c or c[1] is None:
@@ -2800,19 +2801,69 @@ def decide(cands, risky=False):
         ev = (p * odd - 1) * 100 if odd else None
         why = ""
         lvl = "БРАТЬ" if p >= DEC_TAKE[n] else "ОСТОРОЖНО" if p >= DEC_CARE[n] else "ПРОПУСК"
-        if ev is None and lvl == "БРАТЬ":
-            lvl, why = "ОСТОРОЖНО", "кэфа на это нет — выгоду не проверить"
-        elif ev is not None and ev < 0 and lvl != "ПРОПУСК":
-            lvl, why = "ПРОПУСК", f"кэф {odd} ниже справедливого {1 / p:.2f} — выгоды нет"
-        elif ev is not None and ev < DEC_EV_TAKE and lvl == "БРАТЬ":
-            lvl, why = "ОСТОРОЖНО", f"кэф {odd} почти справедливый ({1 / p:.2f})"
+        if rule == "ev":
+            if ev is None and lvl == "БРАТЬ":
+                lvl, why = "ОСТОРОЖНО", "кэфа на это нет — выгоду не проверить"
+            elif ev is not None and ev < 0 and lvl != "ПРОПУСК":
+                lvl, why = "ПРОПУСК", f"кэф {odd} ниже справедливого {1 / p:.2f} — выгоды нет"
+            elif ev is not None and ev < DEC_EV_TAKE and lvl == "БРАТЬ":
+                lvl, why = "ОСТОРОЖНО", f"кэф {odd} почти справедливый ({1 / p:.2f})"
         if risky and lvl == "БРАТЬ":
             lvl, why = "ОСТОРОЖНО", "лига с риском договорных"
-        d = {"lvl": lvl, "label": label, "p": p, "key": key, "risky": risky, "odd": odd, "ev": ev, "why": why}
-        score = (LVL_RANK[lvl], ev if ev is not None else -1, p - DEC_TAKE[n])
+        d = {"lvl": lvl, "label": label, "p": p, "key": key, "risky": risky, "odd": odd, "ev": ev, "why": why,
+             "rule": rule}
+        if rule == "ev":
+            score = (LVL_RANK[lvl], ev if ev is not None else -1, p - DEC_TAKE[n])
+        else:
+            score = (LVL_RANK[lvl], p - DEC_TAKE[n])
         if best is None or score > best[0]:
             best = (score, d)
     return best[1] if best else None
+
+
+def dec_roi_add(db, rule, d, ok):
+    """Условная ставка 1 на каждое БРАТЬ/ОСТОРОЖНО — сравниваем правила не по % угаданного, а по деньгам:
+    правило «по выгоде» берёт кэфы повыше, угадывает реже, но должно платить больше."""
+    if ok is None or d["lvl"] == "ПРОПУСК" or not d.get("odd"):
+        return
+    db.execute("CREATE TABLE IF NOT EXISTS dec_roi(rule TEXT PRIMARY KEY, n INT, ok INT, profit REAL)")
+    pr = (d["odd"] - 1) if ok else -1.0
+    db.execute("INSERT INTO dec_roi VALUES(?,1,?,?) ON CONFLICT(rule) DO UPDATE SET n=n+1, ok=ok+excluded.ok,"
+               " profit=profit+excluded.profit", (rule, int(ok), pr))
+
+
+def dec_roi_get(db):
+    try:
+        return {r: (n, ok, pf) for r, n, ok, pf in db.execute("SELECT rule, n, ok, profit FROM dec_roi")}
+    except sqlite3.Error:
+        return {}
+
+
+def dec_rule_refresh(db):
+    """Само выбирает правило для заголовка: то, что на дистанции дало больший ROI."""
+    global DEC_RULE
+    st = dec_roi_get(db)
+    a, b = st.get("ev"), st.get("p")
+    if not a or not b or min(a[0], b[0]) < DEC_RULE_MIN:
+        return
+    roi_ev, roi_p = a[2] / a[0], b[2] / b[0]
+    new = "p" if roi_p > roi_ev + 0.03 else "ev" if roi_ev > roi_p + 0.03 else DEC_RULE
+    if new != DEC_RULE:
+        msg = f"Решения: теперь правило «{DEC_RULE_NAME[new]}» (ROI {roi_p:+.1%} против {roi_ev:+.1%})"
+        LOG.append(f"{datetime.now():%H:%M} {msg}")
+        print(msg, flush=True)
+        DEC_RULE = new
+
+
+def decide(cands, risky=False):
+    """Одно решение на сообщение. Считаем двумя правилами сразу: «по выгоде кэфа» и «только по вероятности».
+    В заголовок идёт то, что на дистанции зарабатывает больше; второе пишется молча для сравнения.
+    cands: [(подпись, вероятность, исходов 2/3, ключ для проверки[, кэф Фонбета на этот выбор])]."""
+    other = "p" if DEC_RULE == "ev" else "ev"
+    d = _dec_one(cands, risky, DEC_RULE)
+    if d:
+        d["alt"] = _dec_one(cands, risky, other)
+    return d
 
 
 def dec_head(d):
@@ -2867,14 +2918,27 @@ def dec_report(db, tr, facts, title="Решение"):
         out.append(f"{title}: {DEC_ICON[d['lvl']]}: {d['label']} ({pct(d['p'])}) → {res}")
         if ok is not None:
             src_stat(db, "Решение " + d["lvl"], ok)
+            dec_roi_add(db, d.get("rule", "ev"), d, ok)
+            alt = d.get("alt")
+            if alt:
+                ok2 = dec_resolve(alt, facts)
+                if ok2 not in (None, "wait"):
+                    dec_roi_add(db, alt.get("rule", "p"), alt, ok2)
     tr["dec"] = keep
+    dec_rule_refresh(db)
     return out
 
 
 def dec_summary(db):
     acc = [(lv, *src_acc(db, "Решение " + lv)) for lv in ("БРАТЬ", "ОСТОРОЖНО", "ПРОПУСК")]
     acc = [f"{DEC_ICON[lv]} {a:.0%} ({n})" for lv, a, n in acc if a is not None and n >= 5]
-    return ["Точность решений за всё время: " + " · ".join(acc)] if acc else []
+    out = ["Точность решений за всё время: " + " · ".join(acc)] if acc else []
+    st = dec_roi_get(db)
+    parts = [f"{DEC_RULE_NAME[r]}{' ◀' if r == DEC_RULE else ''}: {st[r][0]} ст., угадано {st[r][1] / st[r][0]:.0%}, "
+             f"ROI {st[r][2] / st[r][0]:+.1%}" for r in ("ev", "p") if r in st and st[r][0] >= 5]
+    if parts:
+        out.append("Правила (🟢+🟡, ставка 1): " + " · ".join(parts))
+    return out
 
 
 def sets_summary(tr, word, t1, t2, score):
