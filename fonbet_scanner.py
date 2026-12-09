@@ -9,6 +9,7 @@ LIVE-сканер v6: линия Фонбета каждую секунду + с
   python3 fonbet_scanner.py test     — проверка: видит ли матчи + тест Telegram
   python3 fonbet_scanner.py          — запуск сканера
   python3 fonbet_scanner.py report   — заходы сигналов + ROI и CLV value-ставок (на бумаге)
+  В Telegram «прогноз» — настольный теннис ДО начала: шансы на матч, сеты и вероятный счёт
   python3 fonbet_scanner.py sets     — настольный теннис: чередование, «2 через 2», камбэки по своей базе
   В Telegram боту: «тт», «футбол» или имя игрока/команды — шансы прямо сейчас
 
@@ -65,7 +66,11 @@ TT_ODDS = (1.30, 4.00)
 TT_MIN_POINTS = 18       # не считать value, пока в матче сыграно меньше очков
 TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель
 TT_RUN = 5               # СЕРИЯ: столько очков подряд
-TT_TG_KINDS = {"VALUE", "ПЕРЕЛОМ", "ХОД СЕТОВ"}   # что слать в Telegram; СЕРИЯ и КАМБЭК — только на табло и в базу (это не ставки)
+TT_TG_KINDS = {"VALUE", "ПЕРЕЛОМ", "ХОД СЕТОВ", "ПРОГНОЗ"}   # что слать в Telegram; СЕРИЯ и КАМБЭК — только на табло и в базу (это не ставки)
+TT_PRE_WINDOW = 1800     # прогноз до начала: матчи, которые начнутся в ближайшие 30 мин
+TT_PRE_SEND = 600        # слать ПРОГНОЗ в Telegram за 10 мин до начала (только если расходимся с рынком)
+TT_PRE_EDGE = 0.08       # ...на 8 п.п. и больше по шансу на матч
+TT_ELO_K, TT_ELO_MIN, TT_ELO_W = 12, 30, 60   # рейтинг игроков по своей базе: шаг, мин. сетов, «вес»
 TT_HIST_K = 40           # ход сетов: «вес» модели против статистики базы (больше = осторожнее)
 TT_HIST_MIN = 25         # учитывать закономерность, только если в базе столько похожих случаев
 TT_HIST_MAX_ADJ = 0.15   # ход сетов меняет шанс на сет не больше чем на 15 п.п.
@@ -798,13 +803,32 @@ class SetHistory:
         self.pl = {}        # игрок -> {"W": [взял след., всего], "L": [...], "all": [сетов взял, всего]}
         self.h2h = {}       # (игрок, игрок) -> [побед 1-го, всего]
         self.n = 0
-        for risky, t1, t2, seq in db.execute("SELECT risky, t1, t2, seq FROM tt_hist"):
+        self.elo, self.nsets = {}, {}
+        for risky, t1, t2, seq in db.execute("SELECT risky, t1, t2, seq FROM tt_hist ORDER BY ts"):
             self._count(bool(risky), t1, t2, seq)
+
+    def _elo(self, t1, t2, seq):
+        for c in seq:
+            r1, r2 = self.elo.get(t1, 1500.0), self.elo.get(t2, 1500.0)
+            e1 = 1 / (1 + 10 ** ((r2 - r1) / 400))
+            d = TT_ELO_K * ((c == "1") - e1)
+            self.elo[t1], self.elo[t2] = r1 + d, r2 - d
+            self.nsets[t1] = self.nsets.get(t1, 0) + 1
+            self.nsets[t2] = self.nsets.get(t2, 0) + 1
+
+    def elo_set(self, t1, t2):
+        """Шанс 1-го взять сет по рейтингу + на скольких сетах он держится (меньший из двух)."""
+        n = min(self.nsets.get(t1, 0), self.nsets.get(t2, 0))
+        if n < TT_ELO_MIN:
+            return None, n
+        r1, r2 = self.elo.get(t1, 1500.0), self.elo.get(t2, 1500.0)
+        return 1 / (1 + 10 ** ((r2 - r1) / 400)), n
 
     def _count(self, risky, t1, t2, seq):
         if len(seq) < 3:
             return
         self.n += 1
+        self._elo(t1, t2, seq)
         rel = rel_seq(seq)
         for k in range(1, len(rel)):
             for key, nxt in (((risky, rel[:k]), rel[k]),):
@@ -879,6 +903,28 @@ class SetHistory:
         return max(-TT_HIST_MAX_ADJ, min(TT_HIST_MAX_ADJ, adj)), why
 
 
+def market_point_p(o1, o2):
+    """Вероятность очка, при которой модель даёт тот же шанс на матч, что и кэфы (бисекция)."""
+    if not (o1 and o2):
+        return 0.5
+    target = (1 / o1) / (1 / o1 + 1 / o2)
+    lo, hi = 0.30, 0.70
+    for _ in range(30):
+        mid = (lo + hi) / 2
+        if tt_match_prob(0, 0, tt_set_prob(0, 0, mid), tt_set_prob(0, 0, mid)) < target:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def score_dist(s):
+    """Точный счёт матча до 3 побед при шансе на сет s: {'3:0': p, ..., '0:3': p}."""
+    q = 1 - s
+    return {"3:0": s ** 3, "3:1": 3 * s ** 3 * q, "3:2": 6 * s ** 3 * q * q,
+            "0:3": q ** 3, "1:3": 3 * q ** 3 * s, "2:3": 6 * q ** 3 * s * s}
+
+
 def p_for_set(target):
     lo, hi = 0.2, 0.8
     for _ in range(25):
@@ -903,6 +949,16 @@ def tt_prob_line(t):
             f"Шанс выиграть матч: {t['t1']} {pct(pr['match'])} · {t['t2']} {pct(1 - pr['match'])}{note}{hist}")
 
 
+def tt_fc_line(t):
+    fc = t.get("fc")
+    if not fc:
+        return ""
+    top = " · ".join(f"{k} {pct(v)}" for k, v in fc["dist"][:3])
+    return (f"Прогноз: матч {t['t1']} {pct(fc['match'])} · {t['t2']} {pct(1 - fc['match'])}; "
+            f"каждый сет {pct(fc['set'])}/{pct(1 - fc['set'])}\nВероятный счёт: {top}"
+            + ("" if fc["elo"] else "\n(игроков ещё мало в базе — прогноз только по кэфам)"))
+
+
 class TTScanner:
     def __init__(self, db, tg):
         self.db, self.tg = db, tg
@@ -921,6 +977,9 @@ class TTScanner:
             return False
         self.cool[key] = time.time()
         head = f"{t['t1']} – {t['t2']}  сеты {t['s1']}:{t['s2']}, {t['cur_no']}-й сет {t['cur'][0]}:{t['cur'][1]}"
+        if not t.get("started"):
+            head = f"{t['t1']} – {t['t2']}  начало " + (datetime.fromtimestamp(t["start"]).strftime("%H:%M")
+                                                       if t.get("start") else "скоро")
         risky = " ⚠️ лига с риском договорных" if t["risky"] else ""
         emit(f"{C['m']}{C['B']}[🏓 {kind}]{C['x']} {head}\n      {C['m']}{text}{C['x']}")
         pl = tt_prob_line(t)
@@ -940,13 +999,20 @@ class TTScanner:
             if k.get("parentId"):
                 kids.setdefault(k["parentId"], []).append(k)
         seen = set()
+        now = time.time()
         for e in line.events.values():
-            if e.get("parentId") or e.get("sportId") not in segs or str(e.get("place", "")).lower() != "live":
+            if e.get("parentId") or e.get("sportId") not in segs:
+                continue
+            live = str(e.get("place", "")).lower() == "live"
+            if not live and not (e.get("startTime") and 0 < e["startTime"] - now < TT_PRE_WINDOW):
                 continue
             misc = line.miscs.get(e["id"])
-            if not misc:
+            if live and not misc:
                 continue
-            t = tt_parse(e, misc, kids.get(e["id"], []), line)
+            t = tt_parse(e, misc or {}, kids.get(e["id"], []), line)
+            t["start"] = e.get("startTime")
+            if not live:
+                t["started"] = False
             t["league"] = segs[e["sportId"]]
             t["risky"] = any(w in t["league"].lower() for w in TT_RISKY)
             seen.add(t["id"])
@@ -958,8 +1024,13 @@ class TTScanner:
             self.last[t["id"]] = t
             if prev:
                 self.settle_sets(t, prev)
-            if not t["started"] or t["fin"]:
+            if t["fin"]:
                 continue
+            if not t["started"]:
+                self.pre(t)
+                continue
+            if prev and prev.get("fc"):
+                t["fc"] = prev["fc"]
             t["pr"] = self.probs(t)
             self.signals(t, prev)
             self.swing(t)
@@ -1048,19 +1119,72 @@ class TTScanner:
             self.lows.clear()
 
     def market_p(self, t):
-        """Вероятность очка, при которой модель даёт тот же шанс на матч, что и рынок до начала (бисекция)."""
-        o1, o2 = t.get("p1_open"), t.get("p2_open")
+        """Сила игрока по кэфам до начала матча."""
+        return market_point_p(t.get("p1_open"), t.get("p2_open"))
+
+    def forecast(self, t):
+        """Прогноз ДО начала: шанс на матч, на каждый сет, вероятный счёт (кэфы + рейтинг по своей базе)."""
+        o1, o2 = t["p1"], t["p2"]
         if not (o1 and o2):
-            return 0.5
-        target = (1 / o1) / (1 / o1 + 1 / o2)
-        lo, hi = 0.30, 0.70
-        for _ in range(30):
-            mid = (lo + hi) / 2
-            if tt_match_prob(0, 0, tt_set_prob(0, 0, mid), tt_set_prob(0, 0, mid)) < target:
-                lo = mid
-            else:
-                hi = mid
-        return (lo + hi) / 2
+            return None
+        key = (o1, o2, self.hist.n)
+        if t.get("fc") and t["fc"]["key"] == key:
+            return t["fc"]
+        mk = (1 / o1) / (1 / o1 + 1 / o2)
+        s_mkt = tt_set_prob(0, 0, market_point_p(o1, o2))
+        s, why = s_mkt, []
+        e, n = self.hist.elo_set(t["t1"], t["t2"])
+        if e is not None:
+            w = 0.5 * n / (n + TT_ELO_W)
+            s = (1 - w) * s_mkt + w * e
+            r1, r2 = self.hist.elo.get(t["t1"], 1500), self.hist.elo.get(t["t2"], 1500)
+            why.append(f"рейтинг по базе: {t['t1']} {r1:.0f} · {t['t2']} {r2:.0f} → сет {pct(e)} "
+                       f"(у рынка {pct(s_mkt)}, сетов в базе ≥ {n})")
+        h = self.hist.h2h.get(tuple(sorted((t["t1"], t["t2"]))))
+        if h and h[1]:
+            why.append(f"личные встречи: {tuple(sorted((t['t1'], t['t2'])))[0]} выиграл {h[0]} из {h[1]}")
+        for name in (t["t1"], t["t2"]):
+            d = self.hist.pl.get(name)
+            if d and d["L"][1] >= TT_HIST_MIN // 2:
+                why.append(f"{name}: после проигранного сета берёт следующий в {pct(d['L'][0] / d['L'][1])} "
+                           f"({d['L'][1]} случаев)")
+        match = tt_match_prob(0, 0, s, s)
+        dist = sorted(score_dist(s).items(), key=lambda kv: -kv[1])
+        t["fc"] = {"key": key, "set": s, "match": match, "mkt": mk, "elo": e is not None, "dist": dist, "why": why}
+        return t["fc"]
+
+    def pre(self, t):
+        fc = self.forecast(t)
+        if not fc:
+            return
+        start = t.get("start") or 0
+        left = start - time.time() if start else 0
+        if start and left > TT_PRE_SEND:
+            return
+        edge = fc["match"] - fc["mkt"]
+        if not fc["elo"] or abs(edge) < TT_PRE_EDGE:
+            return
+        fav, odd = (t["t1"], t["p1"]) if edge > 0 else (t["t2"], t["p2"])
+        pm = fc["match"] if edge > 0 else 1 - fc["match"]
+        p = BLEND * pm + (1 - BLEND) * (fc["mkt"] if edge > 0 else 1 - fc["mkt"])
+        ev = (p * odd - 1) * 100
+        text = (f"До начала{f' ~{max(0, round(left / 60))} мин' if start else ''}. Мы за {fav}: "
+                f"{pct(pm)} на матч, рынок даёт {pct(pm - abs(edge))}\n" + tt_fc_line(t)
+                + "".join("\n• " + w for w in fc["why"]))
+        if ev >= TT_EV_MIN and TT_ODDS[0] <= odd <= TT_ODDS[1]:
+            stake = round(BANK * min(MAX_STAKE, max(0.0, (p * odd - 1) / (odd - 1) * KELLY_FRAC)))
+            if t["risky"]:
+                stake = round(stake / 2)
+            sel = "П1" if edge > 0 else "П2"
+            cur = self.db.execute("INSERT OR IGNORE INTO bets VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                  (time.time(), t["id"], f"🏓 {t['t1']} - {t['t2']}", "ТТ Матч", sel, "",
+                                   odd, round(p, 4), round(ev, 1), stake, 0, 0, 0, odd, None, None, None, None))
+            if cur.rowcount:
+                self.send(t, "VALUE", f"{fav} выиграет матч @ {odd} (ставка ДО начала)\n{text}\n"
+                          f"EV +{ev:.0f}% · ставка {stake} · брать от {round((1 + TT_EV_MIN / 100) / p, 2)}",
+                          (t["id"], "pre-value"))
+                return
+        self.send(t, "ПРОГНОЗ", text, (t["id"], "pre"))
 
     def model(self, t):
         pa = sum(a for a, b in t["done"]) + t["cur"][0]
@@ -1410,7 +1534,9 @@ def render_board(sc, tt, feed):
     lines += fb or ["   нет live-матчей"]
     if tt:
         tl, ntt = tt_view(tt, 8)
-        lines.append(f"{C['m']}{C['B']}🏓 Настольный теннис: {ntt} live{C['x']}")
+        nup = sum(1 for t in list(tt.last.values()) if not t.get("started") and t.get("fc"))
+        lines.append(f"{C['m']}{C['B']}🏓 Настольный теннис: {ntt} live, скоро начнутся: {nup} "
+                     f"(боту: «прогноз»){C['x']}")
         lines += tl or ["   нет live-матчей"]
     lines.append(f"{C['y']}{C['B']}Последние сигналы:{C['x']}")
     lines += list(LOG) or ["   пока нет"]
@@ -1421,11 +1547,25 @@ def bot_answer(text, sc, tt):
     q = text.strip().lower().lstrip("/")
     if q in ("", "start", "help", "помощь", "?"):
         return ("Напишите:\n• тт — настольный теннис: шансы взять сет и матч\n"
+                "• прогноз — теннис ДО начала: шанс на матч, сеты, вероятный счёт\n"
                 "• футбол — кто забьёт следующий гол, шанс гола за 10 мин\n"
                 "• имя игрока или команды — подробно по матчу")
     if q in ("тт", "tt", "теннис", "настольный теннис"):
         out, n = tt_view(tt, 15) if tt else ([], 0)
         return f"🏓 Live: {n}. Сет/матч — шансы 1-го / 2-го игрока\n" + ("\n".join(out) or "нет матчей")
+    if q in ("прогноз", "прогнозы", "скоро", "pre"):
+        up = [t for t in (list(tt.last.values()) if tt else []) if not t.get("started") and t.get("fc")]
+        up.sort(key=lambda t: t.get("start") or 0)
+        out = []
+        for t in up[:12]:
+            fc = t["fc"]
+            when = datetime.fromtimestamp(t["start"]).strftime("%H:%M") if t.get("start") else "скоро"
+            mark = " ⭐" if fc["elo"] and abs(fc["match"] - fc["mkt"]) >= TT_PRE_EDGE else ""
+            out.append(f"{when} {short(t['t1'], 12)}–{short(t['t2'], 12)}{mark}\n   матч {pct(fc['match'])}/"
+                       f"{pct(1 - fc['match'])} · сет {pct(fc['set'])} · счёт {fc['dist'][0][0]}"
+                       + ("" if fc["elo"] else " ~"))
+        return (f"🏓 Скоро начнутся: {len(up)}. ⭐ — мы расходимся с рынком, ~ — только по кэфам\n"
+                + ("\n".join(out) or "нет матчей в ближайшие 30 мин"))
     if q in ("футбол", "фут", "fb", "football"):
         out, n = fb_view(sc, 12)
         return f"⚽ Live: {n}. След. гол — хозяева / гости\n" + ("\n".join(out) or "нет матчей")
@@ -1436,6 +1576,9 @@ def bot_answer(text, sc, tt):
                          + (f"угловые {m['c1']}-{m['c2']}\n" if m["c1"] is not None else "")
                          + fb_prob_line(m) + f"\nП1 {m['p1'] or '-'} · X {m['x'] or '-'} · П2 {m['p2'] or '-'}")
     for t in (list(tt.last.values()) if tt else []):
+        if q in (t["t1"] + " " + t["t2"]).lower() and not t.get("started") and t.get("fc"):
+            parts.append(f"🏓 {t['t1']} – {t['t2']} (ещё не начался)\n{t['league']}\n" + tt_fc_line(t)
+                         + "".join("\n• " + w for w in t["fc"]["why"]))
         if q in (t["t1"] + " " + t["t2"]).lower() and t.get("started") and not t.get("fin"):
             sets = " ".join(f"{a}-{b}" for a, b in t["done"])
             parts.append(f"🏓 {t['t1']} – {t['t2']}\n{t['league']}\nсеты {t['s1']}:{t['s2']} ({sets}) · "
