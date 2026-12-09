@@ -70,7 +70,12 @@ TT_ODDS = (1.30, 4.00)
 TT_MIN_POINTS = 18       # не считать value, пока в матче сыграно меньше очков
 TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель
 TT_RUN = 5               # СЕРИЯ: столько очков подряд
-TT_TG_KINDS = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ПРОГНОЗ"}   # ПЕРЕЛОМ (по факту) — только на табло   # что слать в Telegram; СЕРИЯ и КАМБЭК — только на табло и в базу (это не ставки)
+TT_TG_KINDS = None        # None = в Telegram всё; можно ограничить, напр. {"VALUE", "ПРОГНОЗ"}
+HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
+FORECASTS = "all"        # прогнозы в Telegram: "all" — все, "hot" — только с 🔥, "off" — не слать
+FB_PRE_WINDOW = 1800     # футбол: прогноз до начала для матчей в ближайшие 30 мин
+FB_PRE_SEND = 900        # ... слать за 15 мин до начала
+FB_LIVE_FC = (15, 30, 45, 60, 75)   # футбол: прогноз по ходу матча на этих минутах (45 = перерыв)   # что слать в Telegram; СЕРИЯ и КАМБЭК — только на табло и в базу (это не ставки)
 TT_PRE_WINDOW = 1800     # прогноз до начала: матчи, которые начнутся в ближайшие 30 мин
 TT_PRE_SEND = 600        # слать ПРОГНОЗ в Telegram за 10 мин до начала (только если расходимся с рынком)
 TT_PRE_EDGE = 0.08       # ...на 8 п.п. и больше по шансу на матч
@@ -251,8 +256,9 @@ class Line:
                 segs[i] = name
         return segs
 
-    def matches(self):
+    def matches(self, upcoming=False):
         segs = self.football_segments()
+        now = time.time()
         children = {}
         for e in self.events.values():
             if e.get("parentId"):
@@ -264,12 +270,19 @@ class Line:
             if CYBER_NICK.search(str(e.get("team1", ""))) or CYBER_NICK.search(str(e.get("team2", ""))):
                 continue   # киберфутбол: «Италия (Henry)»
             place = e.get("place")
-            if place is not None and str(place).lower() != "live":
-                continue
-            m = self.miscs.get(e["id"])
-            if not m:
-                continue
-            minute = match_minute(m, start=e.get("startTime"))
+            live = place is None or str(place).lower() == "live"
+            if upcoming:
+                st = e.get("startTime") or 0
+                if live or not (0 < st - now < FB_PRE_WINDOW):
+                    continue
+                m, minute = self.miscs.get(e["id"]) or {}, 0
+            else:
+                if not live:
+                    continue
+                m = self.miscs.get(e["id"])
+                if not m:
+                    continue
+                minute = match_minute(m, start=e.get("startTime"))
             c1 = c2 = None
             for ch in children.get(e["id"], []):
                 if "углов" in str(ch.get("name", "")).lower():
@@ -810,6 +823,49 @@ def horizon(p10, minutes, rem):
     return 1 - math.exp(-hz * min(minutes, rem))
 
 
+def fb_scores(s1, s2, lh, la, k=3):
+    ah, aa = pois_list(lh), pois_list(la)
+    d = {}
+    for i, x in enumerate(ah):
+        for j, y in enumerate(aa):
+            key = f"{s1 + i}:{s2 + j}"
+            d[key] = d.get(key, 0) + x * y
+    return sorted(d.items(), key=lambda kv: -kv[1])[:k]
+
+
+def fb_forecast_text(m, title):
+    """Прогноз вперёд по матчу: исход, голы, первый/следующий гол, тотал, вероятный счёт."""
+    pr = m.get("pr") or fb_probs(m)
+    if not pr:
+        return None
+    lh, la = pr["lam"] * pr["share"], pr["lam"] * (1 - pr["share"])
+    ph, pd, pa = outcome(m["s1"], m["s2"], lh, la)
+    rem = max(1.0, 94 - (m["minute"] or 0))
+    nxt = "Первый гол" if m["s1"] + m["s2"] == 0 else "Следующий гол"
+    lines = [f"Исход: {m['t1']} {pct(ph)} · ничья {pct(pd)} · {m['t2']} {pct(pa)}",
+             f"Ждём ещё ~{pr['lam']:.1f} гола. {nxt}: {m['t1']} {pct(pr['home'])} · {m['t2']} {pct(pr['away'])}"
+             f" · не будет {pct(pr['none'])}"]
+    g = pr.get("goal")
+    p10 = g["p10"] if g else pr["g10"]
+    lines.append(f"Гол за 10 мин: {pct(p10)} · за 15 мин: {pct(horizon(p10, 15, rem))}" + (" 🧠" if g else ""))
+    goals = m["s1"] + m["s2"]
+    try:
+        L = float(m["tline"]) if m.get("tline") else goals + math.floor(pr["lam"]) + 0.5
+    except ValueError:
+        L = goals + math.floor(pr["lam"]) + 0.5
+    need = int(L - goals + 0.5)
+    if need > 0:
+        po = p_at_least(need, pr["lam"])
+        lines.append(f"Тотал {L:g}: ТБ {pct(po)} · ТМ {pct(1 - po)}")
+    if m["s1"] == 0 or m["s2"] == 0:
+        b1 = 1.0 if m["s1"] else 1 - math.exp(-lh)
+        b2 = 1.0 if m["s2"] else 1 - math.exp(-la)
+        lines.append(f"Обе забьют: {pct(b1 * b2)}")
+    lines.append("Вероятный итоговый счёт: " + " · ".join(f"{k} {pct(v)}" for k, v in fb_scores(m["s1"], m["s2"], lh, la)))
+    lines.append(f"(расчёт {pr['src']})")
+    return "\n".join(lines)
+
+
 def fb_prob_line(m):
     pr = m.get("pr")
     if not pr:
@@ -1188,8 +1244,14 @@ def tt_fc_line(t):
     if not fc:
         return ""
     top = " · ".join(f"{k} {pct(v)}" for k, v in fc["dist"][:3])
-    return (f"Прогноз: матч {t['t1']} {pct(fc['match'])} · {t['t2']} {pct(1 - fc['match'])}; "
-            f"каждый сет {pct(fc['set'])}/{pct(1 - fc['set'])}\nВероятный счёт: {top}"
+    tot = ""
+    if fc.get("tmean"):
+        tot = f"\nТотал очков матча: ждём ~{fc['tmean']:.0f}; ТБ {fc['tline']} — {pct(fc['tover'])}, ТМ — {pct(1 - fc['tover'])}"
+        if t.get("tover") and t.get("tunder"):
+            tot += f" (Фонбет ТБ {t['tover']} / ТМ {t['tunder']})"
+    return (f"Прогноз: матч {t['t1']} {pct(fc['match'])} · {t['t2']} {pct(1 - fc['match'])}\n"
+            f"1-й сет: {t['t1']} {pct(fc['set'])} · {t['t2']} {pct(1 - fc['set'])} (и каждый следующий примерно так же)"
+            f"\nВероятный счёт: {top}{tot}"
             + ("" if fc["elo"] else "\n(игроков ещё мало в базе — прогноз только по кэфам)"))
 
 
@@ -1217,10 +1279,15 @@ class TTScanner:
                                                        if t.get("start") else "скоро")
         risky = " ⚠️ лига с риском договорных" if t["risky"] else ""
         emit(f"{C['m']}{C['B']}[🏓 {kind}]{C['x']} {head}\n      {C['m']}{text}{C['x']}")
-        pl = tt_prob_line(t)
-        if kind in TT_TG_KINDS:
-            note = "" if kind == "VALUE" else "\nℹ️ Это наблюдение, а не совет на ставку"
-            self.tg.send(f"🏓 {kind}\n{head}\n{t['league']}{risky}\n{text}" + (f"\n{pl}" if pl else "") + note)
+        pl = tt_prob_line(t) if t.get("started") else ""
+        if TT_TG_KINDS is None or kind in TT_TG_KINDS:
+            hot = kind in HOT or key[-1] == "hot"
+            if kind == "ПРОГНОЗ" and (FORECASTS == "off" or (FORECASTS == "hot" and not hot)):
+                pass
+            else:
+                note = "" if hot else "\nℹ️ Для сведения, не совет на ставку"
+                self.tg.send(f"{'🔥 ВАЖНО · ' if hot else ''}🏓 {kind}\n{head}\n{t['league']}{risky}\n{text}"
+                             + (f"\n{pl}" if pl and kind != "ПРОГНОЗ" else "") + note)
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (time.time(), t["id"], "ТТ " + kind, "", t["cur_no"], t["s1"], t["s2"], text))
         return True
@@ -1267,6 +1334,8 @@ class TTScanner:
             if prev and prev.get("fc"):
                 t["fc"] = prev["fc"]
             t["pr"] = self.probs(t)
+            if prev and prev.get("cur_no") != t["cur_no"] and sum(t["cur"]) <= 3:
+                self.set_forecast(t)
             self.signals(t, prev)
             self.swing(t)
             self.value(t)
@@ -1482,8 +1551,31 @@ class TTScanner:
                            f"({d['L'][1]} случаев)")
         match = tt_match_prob(0, 0, s, s)
         dist = sorted(score_dist(s).items(), key=lambda kv: -kv[1])
-        t["fc"] = {"key": key, "set": s, "match": match, "mkt": mk, "elo": e is not None, "dist": dist, "why": why}
+        pt = p_for_set(s)
+        tot = tt_total_dist({"done": [], "cur": (0, 0), "s1": 0, "s2": 0}, pt)
+        z = sum(tot.values()) or 1
+        mean = sum(n * v for n, v in tot.items()) / z
+        try:
+            L = float(t["tline"]) if t.get("tline") else round(mean) - 0.5
+        except (ValueError, TypeError):
+            L = round(mean) - 0.5
+        over = sum(v for n, v in tot.items() if n > L) / z
+        t["fc"] = {"key": key, "set": s, "match": match, "mkt": mk, "elo": e is not None, "dist": dist, "why": why,
+                   "tmean": mean, "tline": L, "tover": over}
         return t["fc"]
+
+    def set_forecast(self, t):
+        """В перерыве между сетами: кто возьмёт этот и следующие сеты, матч, тотал очков."""
+        pr = t["pr"]
+        so = t["sets_odds"].get(t["cur_no"])
+        mk = (1 / so[0]) / (1 / so[0] + 1 / so[1]) if so else None
+        hot = max(pr["set"], 1 - pr["set"]) >= 0.65 or (mk is not None and abs(pr["set"] - mk) >= 0.08) \
+            or abs(pr.get("adj") or 0) >= TT_HIST_SIGNAL
+        fav = t["t1"] if pr["set"] >= 0.5 else t["t2"]
+        text = (f"Начинается {t['cur_no']}-й сет. Скорее возьмёт {fav} ({pct(max(pr['set'], 1 - pr['set']))})"
+                + (f", рынок {pct(mk if pr['set'] >= 0.5 else 1 - mk)}" if mk is not None else "")
+                + "\n" + tt_prob_line(t) + "".join("\n• " + w for w in (pr.get("why") or [])))
+        self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""))
 
     def pre(self, t):
         fc = self.forecast(t)
@@ -1495,6 +1587,9 @@ class TTScanner:
             return
         edge = fc["match"] - fc["mkt"]
         if not fc["elo"] or abs(edge) < TT_PRE_EDGE:
+            when = f" ~{max(0, round(left / 60))} мин" if start else ""
+            self.send(t, "ПРОГНОЗ", f"До начала{when}.\n" + tt_fc_line(t)
+                      + "".join("\n• " + w for w in fc["why"]), (t["id"], "pre", ""))
             return
         fav, odd = (t["t1"], t["p1"]) if edge > 0 else (t["t2"], t["p2"])
         pm = fc["match"] if edge > 0 else 1 - fc["match"]
@@ -1516,7 +1611,7 @@ class TTScanner:
                           f"EV +{ev:.0f}% · ставка {stake} · брать от {round((1 + TT_EV_MIN / 100) / p, 2)}",
                           (t["id"], "pre-value"))
                 return
-        self.send(t, "ПРОГНОЗ", text, (t["id"], "pre"))
+        self.send(t, "ПРОГНОЗ", text, (t["id"], "pre", "hot"))
 
     def model(self, t):
         pa = sum(a for a, b in t["done"]) + t["cur"][0]
@@ -1651,6 +1746,8 @@ class Scanner:
         self.goal_ts = {}   # id -> время последнего гола
         self.hl_seen = {}
         self.gm = GoalModel(db)
+        self.fc_sent = set()     # (id, этап) — прогнозы, которые уже отправили
+        self.ht = {}             # id -> с какого момента минута стоит на 45 (перерыв)
         self.obs_ts = {}         # id -> когда последний раз записали наблюдение
         self.last_resolve = 0
 
@@ -1675,9 +1772,53 @@ class Scanner:
                 st = "\n" + st
         pl = fb_prob_line(m)
         pl = "\n" + pl if pl and kind != "ГОЛ" else ""
-        self.tg.send(f"{EMOJI.get(kind, '')} {kind} · {m['minute']}'\n{head}{corners}\n{m['league']}\n{text}{st}{pl}{odds}")
+        hot = "🔥 ВАЖНО · " if kind in HOT else ""
+        self.tg.send(f"{hot}{EMOJI.get(kind, '')} {kind} · {m['minute']}'\n{head}{corners}\n{m['league']}\n{text}{st}{pl}{odds}")
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (time.time(), m["id"], kind, side, m["minute"], m["s1"], m["s2"], text))
+
+    def fc_send(self, m, stage, title, hot=False):
+        if (m["id"], stage) in self.fc_sent or FORECASTS == "off" or (FORECASTS == "hot" and not hot):
+            return
+        self.fc_sent.add((m["id"], stage))
+        if len(self.fc_sent) > 20000:
+            self.fc_sent.clear()
+        text = fb_forecast_text(m, title)
+        if not text:
+            return
+        head = f"{m['t1']} {m['s1']}:{m['s2']} {m['t2']}"
+        emit(f"{C['c']}{C['B']}[⚽ ПРОГНОЗ] {title}{C['x']} {head}")
+        self.tg.send(f"{'🔥 ВАЖНО · ' if hot else ''}🔮 ⚽ ПРОГНОЗ · {title}\n{head}\n{m['league']}\n{text}"
+                     f"\nП1 {m['p1'] or '-'} · X {m['x'] or '-'} · П2 {m['p2'] or '-'}"
+                     + (f" · ТБ{m['tline']} {m['tover']} / ТМ {m['tunder']}" if m["tline"] else ""))
+
+    def pre(self, upcoming):
+        """Футбол ДО начала: за 15 мин до старта — исход, голы, первый гол, тотал, счёт."""
+        now = time.time()
+        for m in upcoming:
+            if not (m["p1"] and m["tline"]) or (m.get("start") or 0) - now > FB_PRE_SEND:
+                continue
+            m["pr"] = fb_probs(m)
+            when = datetime.fromtimestamp(m["start"]).strftime("%H:%M") if m.get("start") else "скоро"
+            self.fc_send(m, "pre", f"до начала (старт {when})")
+
+    def live_fc(self, m, prev, now):
+        """Футбол по ходу: прогноз на 15/30/60/75-й минуте и в перерыве."""
+        if m["minute"] is None or m["blocked"] or not m.get("pr"):
+            return
+        mid, minute = m["id"], m["minute"]
+        if minute == 45 and prev and prev["minute"] == 45:
+            self.ht.setdefault(mid, now)
+        else:
+            self.ht.pop(mid, None)
+        g = (m.get("pr") or {}).get("goal")
+        hot = bool(g and g["p10"] >= GOAL_ALERT)
+        for st in FB_LIVE_FC:
+            if st == 45:
+                if mid in self.ht and now - self.ht[mid] >= 120:
+                    self.fc_send(m, 45, "перерыв — на 2-й тайм", hot)
+            elif st <= minute < st + 3:
+                self.fc_send(m, st, f"{minute}' — что дальше", hot)
 
     @staticmethod
     def ago(h, seconds):
@@ -1837,6 +1978,8 @@ class Scanner:
                         and pr["g10"] >= BREW_MIN and pr["g10"] >= old["pr"]["g10"] * BREW_RATIO:
                     self.signal(m, "ГОЛ НАЗРЕВАЕТ", f"Шанс гола за 10 мин: {pct(old['pr']['g10'])} → "
                                 f"{pct(pr['g10'])} (букмекер ждёт гол)")
+
+            self.live_fc(m, prev, now)
 
             # --- ТМ: поздно, голов мало, угловых почти нет ---
             if minute >= TM_MIN and goals <= TM_MAX_GOALS and m["c1"] is not None \
@@ -2046,6 +2189,10 @@ def run():
             line.apply(d, full)
             matches = line.matches()
             sc.process(matches)
+            try:
+                sc.pre(line.matches(upcoming=True))
+            except Exception as e:
+                LOG.append(f"{datetime.now():%H:%M} ⚠️ прогноз футбола: {e!r}"[:90])
             if tt:
                 try:
                     tt.process(line)
