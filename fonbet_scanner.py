@@ -1987,7 +1987,10 @@ class TTLearn:
         w = self.w.get(kind)
         if not w:
             return pm if pk is None else BLEND * pm + (1 - BLEND) * pk
-        return sigm(sum(a * b for a, b in zip(w, self.feats(pm, pk, *ctx))))
+        q = sigm(sum(a * b for a, b in zip(w, self.feats(pm, pk, *ctx))))
+        if pk is not None:   # не выходим за пределы модели и рынка: «46% при модели 31% и рынке 38%» — ошибка
+            q = min(max(q, min(pm, pk) - 0.03), max(pm, pk) + 0.03)
+        return q
 
     def tbias(self, risky):
         return self.bias.get(int(bool(risky)), 0.0)
@@ -2074,6 +2077,14 @@ class TTScanner:
     def segments(self, line):
         roots = {i for i, s_ in line.sports.items() if "настольный теннис" in str(s_.get("name", "")).lower()}
         return {i: str(s_.get("name", "")) for i, s_ in line.sports.items() if s_.get("parentId") in roots}
+
+    @staticmethod
+    def short_head(t):
+        if t.get("started"):
+            st = f"сеты {t['s1']}:{t['s2']}, идёт {t['cur_no']}-й"
+        else:
+            st = "начало " + (datetime.fromtimestamp(t["start"]).strftime("%H:%M") if t.get("start") else "скоро")
+        return f"🏓 {t['t1']} – {t['t2']} · {st}" + (" · ⚠️ договорные" if t["risky"] else "")
 
     def send(self, t, kind, text, key, top="", short=False):
         if time.time() - self.cool.get(key, 0) < COOLDOWN:
@@ -2629,6 +2640,12 @@ class TTScanner:
                                        odd, None, None, None, None))
                 if cur.rowcount:
                     what = "матч" if market == "ТТ Матч" else f"{setno}-й сет"
+                    if TT_SHORT:
+                        lv = "🟡 ОСТОРОЖНО" if t["risky"] else "🟢 БРАТЬ"
+                        self.send(t, "VALUE", f"{self.short_head(t)}\n💰 {what[0].upper() + what[1:]}: {name} "
+                                  f"{p * 100:.0f}% @ {odd} (EV +{ev:.0f}%) → {lv}",
+                                  (t["id"], market, sel), short=True)
+                        continue
                     self.send(t, "VALUE", f"{name} выиграет {what} @ {odd}\n"
                               f"вероятность {p * 100:.0f}% (модель {pmod * 100:.0f}%, рынок {pmkt * 100:.0f}%); "
                               f"очко: {mdl['p'] * 100:.0f}% (по рынку до матча {mdl['p0'] * 100:.0f}%)\n"
@@ -2663,7 +2680,11 @@ class TTScanner:
                                    odd, round(p, 4), round(ev, 1), stake, t["cur_no"], t["s1"], t["s2"],
                                    odd, None, None, None, None))
             self.total_bet.add(t["id"])
-            if cur.rowcount:
+            if cur.rowcount and TT_SHORT:
+                lv = "🟡 ОСТОРОЖНО" if t["risky"] else "🟢 БРАТЬ"
+                self.send(t, "VALUE", f"{self.short_head(t)}\n💰 Тотал {sel} {t['tline']}: {pct(p)} @ {odd} "
+                          f"(EV +{ev:.0f}%) → {lv}", (t["id"], "total", sel), short=True)
+            elif cur.rowcount:
                 self.send(t, "VALUE", f"{sel} {t['tline']} очков за матч @ {odd}\n"
                           f"вероятность {pct(p)} (модель {pct(pmod)}, рынок {pct(pmkt)}); ждём ~{T['mean']:.0f} очков\n"
                           f"EV +{ev:.0f}% · ставка {stake} · брать от {round((1 + TT_EV_MIN / 100) / p, 2)}",
@@ -3035,7 +3056,7 @@ PICK_TTL = 300           # сравниваются все, что пришли 
 _DEC_RE = re.compile(r"^(🟢 БРАТЬ|🟡 ОСТОРОЖНО): (.+?)(?: @ ([\d.]+))? \((\d+)%[^)]*\)")
 _SKIP_RE = re.compile(r"^⚪ ПРОПУСК — .*?\(лучшее: (.+?) (\d+)%(?: @ ([\d.]+))?\)")
 _SPORT_ICON = {"🏓": "tt", "⚽": "fb", "🏒": "hockey", "🎾": "tennis"}
-_SHORT_RE = re.compile(r"^(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|⚪ ПРОПУСК)")
+_SHORT_RE = re.compile(r"^(?:💰 )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|⚪ ПРОПУСК)")
 
 
 def pick_parse(text):
