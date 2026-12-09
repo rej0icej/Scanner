@@ -991,6 +991,19 @@ def fb_probs(m, st=None, full=94):
             "none": 1 - anyg, "g10": 1 - math.exp(-lam * min(10.0, rem) / rem), "src": src}
 
 
+def missed_goal(db, mid, m, now):
+    """Сканер только что запустился (или матч вернулся в линию): был ли гол, пока мы не смотрели?
+    Сравниваем со счётом, сохранённым в базе за последние 15 минут."""
+    row = db.execute("SELECT s1, s2, last_ts FROM matches WHERE id=?", (mid,)).fetchone()
+    if not row or row[0] is None or now - (row[2] or 0) > 900:
+        return None
+    o1, o2 = row[0], row[1]
+    if m["s1"] + m["s2"] <= o1 + o2:
+        return None
+    who = m["t1"] if m["s1"] > o1 and m["s2"] <= o2 else (m["t2"] if m["s2"] > o2 and m["s1"] <= o1 else None)
+    return f"Забил: {who}" if who else f"Было {o1}:{o2}"
+
+
 def pre_stage(left):
     """Этап предматча: 30/20/10/5 — ближайший, в который уже попали (None — рано или уже начался)."""
     st = [x for x in PRE_STAGES if 0 < left <= x * 60 + 30]
@@ -2494,6 +2507,10 @@ class SportScanner:
             mid, prev = m["id"], self.last.get(m["id"])
             seen.add(mid)
             self.last[mid] = m
+            if not prev and self.sport == "hockey":
+                mg = missed_goal(self.db, mid, m, now)
+                if mg:
+                    self.send(m, "ГОЛ", f"{mg} (пока сканер перезапускался)", (mid, "goal", m["s1"], m["s2"]))
             self.db.execute("""INSERT INTO matches VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET last_ts=excluded.last_ts, minute=excluded.minute,
                 s1=excluded.s1, s2=excluded.s2""", (mid, m["t1"], m["t2"], m["league"], now, now, m["minute"],
@@ -2733,6 +2750,11 @@ class Scanner:
                     m["tline"], m["tover"], m["tunder"])
             if not prev or tick != prev["tick"]:
                 self.db.execute("INSERT INTO ticks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (now, mid) + tick)
+            if not prev:
+                mg = missed_goal(self.db, mid, m, now)
+                if mg:
+                    self.last[mid] = m
+                    self.signal(m, "ГОЛ", f"{mg} (пока сканер перезапускался)", side=f"{m['s1']}-{m['s2']}")
             self.db.execute("""INSERT INTO matches VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET last_ts=excluded.last_ts, minute=excluded.minute,
                 s1=excluded.s1, s2=excluded.s2, c1=excluded.c1, c2=excluded.c2""",
