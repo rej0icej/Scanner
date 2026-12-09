@@ -1602,6 +1602,7 @@ class SetHistory:
         self.lbase = {}     # (лига, длина) -> [A, всего]
         self.lfull = {}     # (лига, весь ход сетов 1/2) -> матчей
         self.lfull_rel = {} # (лига, весь ход A/B) -> матчей
+        self.ffull = {}     # (лига «все залы», весь ход 1/2) -> матчей
         for risky, t1, t2, seq, league in db.execute("SELECT risky, t1, t2, seq, league FROM tt_hist ORDER BY ts"):
             self._count(bool(risky), t1, t2, seq, league)
         self.cb_glob, self.cb_pl, self.cb_blown = {}, {}, {}
@@ -1672,13 +1673,18 @@ class SetHistory:
         if lg:
             self.lfull[(lg, seq)] = self.lfull.get((lg, seq), 0) + 1
             self.lfull_rel[(lg, rel)] = self.lfull_rel.get((lg, rel), 0) + 1
-            for k in range(1, len(rel)):
-                c = self.lpat.setdefault((lg, rel[:k]), [0, 0])
-                c[0] += rel[k] == "A"
-                c[1] += 1
-                b = self.lbase.setdefault((lg, k), [0, 0])
-                b[0] += rel[k] == "A"
-                b[1] += 1
+            for g in (lg, league_family(lg)):           # и зал, и вся лига (все залы вместе)
+                if not g:
+                    continue
+                if g != lg:
+                    self.ffull[(g, seq)] = self.ffull.get((g, seq), 0) + 1
+                for k in range(1, len(rel)):
+                    c = self.lpat.setdefault((g, rel[:k]), [0, 0])
+                    c[0] += rel[k] == "A"
+                    c[1] += 1
+                    b = self.lbase.setdefault((g, k), [0, 0])
+                    b[0] += rel[k] == "A"
+                    b[1] += 1
         for k in range(1, len(rel)):
             for key, nxt in (((risky, rel[:k]), rel[k]),):
                 c = self.pat.setdefault(key, [0, 0])
@@ -1720,6 +1726,11 @@ class SetHistory:
         rel = rel_seq(seq)
         lg = league_key(t.get("league"))
         lc, lb = self.lpat.get((lg, rel)), self.lbase.get((lg, len(rel)))
+        fam = league_family(lg)
+        if fam and not (lc and lc[1] >= TT_LEAGUE_MIN):     # в зале мало — берём всю лигу (все залы)
+            fc_, fb_ = self.lpat.get((fam, rel)), self.lbase.get((fam, len(rel)))
+            if fc_ and fc_[1] >= TT_LEAGUE_MIN:
+                lg, lc, lb = fam, fc_, fb_
         where = "в базе"
         maxadj = TT_HIST_MAX_ADJ
         if lc and lb and lc[1] >= TT_LEAGUE_MIN and lb[1]:
@@ -1769,6 +1780,9 @@ class SetHistory:
         rel = rel_seq(seq)
         lg = league_key(t.get("league"))
         c = self.lpat.get((lg, rel))
+        fam = league_family(lg)
+        if fam and (not c or c[1] < TT_LEAGUE_MIN) and (self.lpat.get((fam, rel)) or [0, 0])[1] >= TT_LEAGUE_MIN:
+            lg, c = fam, self.lpat[(fam, rel)]
         if not c or c[1] < TT_LEAGUE_MIN:
             return None
         rate = c[0] / c[1]
@@ -1781,7 +1795,7 @@ class SetHistory:
     def ladder_report(self, top=6):
         """По каждой лиге: самые частые полные лесенки и куда идёт следующий сет после каждого начала."""
         leagues = {}
-        for (lg, seq), n in self.lfull.items():
+        for (lg, seq), n in list(self.ffull.items()) + list(self.lfull.items()):   # сначала лиги целиком
             leagues.setdefault(lg, []).append((n, seq))
         out = []
         for lg, rows in sorted(leagues.items(), key=lambda x: -sum(n for n, _ in x[1])):
@@ -1806,6 +1820,20 @@ class SetHistory:
 TT_LEAGUE_MIN = 20       # своя статистика лиги — от стольких матчей с таким же ходом сетов
 TT_LEAGUE_STRONG = 60    # от стольких — лесенке лиги можно сильнее сдвигать шанс
 TT_LEAGUE_MAX_ADJ = 0.25
+
+
+def league_family(lg):
+    """Все залы одной лиги вместе: «Россия. Лига Про А5. Москва» → «Россия. Лига Про (все залы)»,
+    «Setka Cup. Прага» → «Setka Cup (все залы)». Нужна, когда в отдельном зале матчей ещё мало."""
+    if not lg:
+        return ""
+    m = re.search(r"\s+[АA]\d+\b", lg)
+    if m:
+        return lg[:m.start()].rstrip(". ") + " (все залы)"
+    head = lg.split(". ")[0]
+    if head != lg and re.search(r"cup|лига|league|series", head, re.I):
+        return head + " (все залы)"
+    return ""
 
 
 def league_key(league):
@@ -4062,15 +4090,26 @@ def lad_log(db, d, winners, ok):
     pat = lad_pat(winners, key[1], key[2])
     if pat is None:
         return
+    lad_table(db)
+    db.execute("INSERT INTO lad_dec(ts, lg, setno, live, pat, p, odd, ok, fam) VALUES(?,?,?,?,?,?,?,?,?)",
+               (time.time(), d["lg"], key[1], int("live" in key), pat, d["p"], d.get("odd"), int(ok),
+                league_family(d["lg"])))
+
+
+def lad_table(db):
     db.execute("CREATE TABLE IF NOT EXISTS lad_dec(ts REAL, lg TEXT, setno INT, live INT, pat TEXT, p REAL, odd REAL, ok INT)")
-    db.execute("INSERT INTO lad_dec VALUES(?,?,?,?,?,?,?,?)", (time.time(), d["lg"], key[1], int("live" in key),
-                                                                 pat, d["p"], d.get("odd"), int(ok)))
+    try:
+        db.execute("ALTER TABLE lad_dec ADD COLUMN fam TEXT DEFAULT ''")
+    except sqlite3.Error:
+        pass
 
 
 def lad_stats(db, lg, pat, live):
     """По этой лесенке: сначала в этой лиге, если ставок мало — по всем лигам. (n, зашло, ROI, погрешность, где)."""
     try:
-        for where, q, a in ((f"«{lg}»", "lg=? AND", (lg,)), ("все лиги", "", ())):
+        fam = league_family(lg)
+        lv = [(f"«{lg}»", "lg=? AND", (lg,))] + ([(f"«{fam}»", "fam=? AND", (fam,))] if fam else []) + [("все лиги", "", ())]
+        for where, q, a in lv:
             rows = db.execute(f"SELECT odd, ok FROM lad_dec WHERE {q} pat=? AND live=? AND odd IS NOT NULL "
                               "ORDER BY ts DESC LIMIT 300", a + (pat, int(live))).fetchall()
             if len(rows) >= LAD_MIN or not q:
@@ -4106,6 +4145,7 @@ def lad_gate(db, d, done, lg):
 
 def lad_report(db):
     try:
+        lad_table(db)
         rows = db.execute("SELECT live, pat, odd, ok FROM lad_dec WHERE odd IS NOT NULL").fetchall()
     except sqlite3.Error:
         rows = []
