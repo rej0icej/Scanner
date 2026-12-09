@@ -104,6 +104,9 @@ VALUE_MUTE_N, VALUE_MUTE_ROI = 40, -5   # VALUE-рынок в минусе (ROI 
                                         # но продолжает ставить «на бумаге»; вернётся, когда выйдет в плюс
 LEARN_L2 = 0.02           # осторожность обучения (тянет веса к «модель и рынок пополам»)
 HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
+FB_GOALS_ONLY = True     # футбол: в Telegram только «БУДЕТ ГОЛ» (и итог ✅/❌), остальное — только в базу
+FB_GOAL_BREW_MIN = 0.30  # в этом режиме сигнал по кэфам — только если шанс гола за 10 мин уже >= 30%
+FB_GOAL_COOL = 900       # «БУДЕТ ГОЛ» по одному матчу не чаще раза в 15 мин
 TT_PRE_ALL = False       # настольный теннис до начала: False — только когда мы расходимся с рынком (⭐), True — все
 FORECASTS = "all"        # прогнозы в Telegram: "all" — все, "hot" — только с 🔥, "off" — не слать
 PRE_STAGES = (30, 20, 10, 5)   # прогноз ДО начала — за 30, 20, 10 и 5 мин (все виды спорта)
@@ -2665,6 +2668,7 @@ class Scanner:
         self.last = {}      # id -> последний снимок
         self.cool = {}
         self.goal_ts = {}   # id -> время последнего гола
+        self.alerts = {}    # id -> (время сигнала «БУДЕТ ГОЛ», голов тогда, заголовок, минута)
         self.hl_seen = {}
         self.gm = GoalModel(db)
         self.fc_sent = set()     # (id, этап) — прогнозы, которые уже отправили
@@ -2673,10 +2677,16 @@ class Scanner:
         self.last_resolve = 0
 
     def signal(self, m, kind, text, side=""):
+        if FB_GOALS_ONLY and kind == "ГОЛ НАЗРЕВАЕТ":
+            return self.goal_alert(m, text, side)
         key = (m["id"], kind, side)
         if time.time() - self.cool.get(key, 0) < COOLDOWN:
             return
         self.cool[key] = time.time()
+        if FB_GOALS_ONLY:          # тихий режим: всё, кроме «БУДЕТ ГОЛ», только в базу (для отчёта и обучения)
+            self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
+                            (time.time(), m["id"], kind, side, m["minute"], m["s1"], m["s2"], text))
+            return
         score = f"{m['s1']}:{m['s2']}"
         corners = f" | угл {m['c1']}-{m['c2']}" if m["c1"] is not None else ""
         head = f"{m['t1']} {score} {m['t2']}"
@@ -2699,7 +2709,40 @@ class Scanner:
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (time.time(), m["id"], kind, side, m["minute"], m["s1"], m["s2"], text))
 
+    def goal_alert(self, m, text, side):
+        now = time.time()
+        if now - self.cool.get((m["id"], "goal_alert"), 0) < FB_GOAL_COOL:
+            return
+        pr = m.get("pr") or {}
+        p10 = (pr.get("goal") or {}).get("p10") or pr.get("g10")
+        if not p10 or (side != "learn" and p10 < FB_GOAL_BREW_MIN):
+            return
+        self.cool[(m["id"], "goal_alert")] = now
+        head = f"{m['t1']} {m['s1']}:{m['s2']} {m['t2']}"
+        emit(f"{C['y']}{C['B']}[БУДЕТ ГОЛ] {m['minute']}'{C['x']} {head} — {pct(p10)}")
+        why = [ln[len("Почему: "):] for ln in text.splitlines() if ln.startswith("Почему: ")]
+        self.tg.send(f"⚽ БУДЕТ ГОЛ · {m['minute']}'\n{head}\n{m['league']}\n"
+                     f"Гол в ближайшие 10 мин: {pct(p10)}" + (f"\n{why[0]}" if why else ""), route="fb")
+        self.alerts[m["id"]] = (now, m["s1"] + m["s2"], head, m["minute"])
+        self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
+                        (now, m["id"], "ГОЛ НАЗРЕВАЕТ", side, m["minute"], m["s1"], m["s2"], text))
+
+    def goal_alert_check(self, m, now):
+        a = self.alerts.get(m["id"])
+        if not a:
+            return
+        ts, goals, head, minute = a
+        if m["s1"] + m["s2"] > goals:
+            self.alerts.pop(m["id"])
+            self.tg.send(f"✅ ГОЛ через {max(1, round((now - ts) / 60))} мин · {m['t1']} {m['s1']}:{m['s2']} {m['t2']}",
+                         route="fb")
+        elif now - ts > 600:
+            self.alerts.pop(m["id"])
+            self.tg.send(f"❌ За 10 мин гола нет · {head} (сигнал на {minute}')", route="fb")
+
     def fc_send(self, m, stage, title, hot=False):
+        if FB_GOALS_ONLY:
+            return
         if (m["id"], stage) in self.fc_sent or FORECASTS == "off" or (FORECASTS == "hot" and not hot):
             return
         self.fc_sent.add((m["id"], stage))
@@ -2761,6 +2804,8 @@ class Scanner:
         for m in matches:
             mid, prev = m["id"], self.last.get(m["id"])
             h = self.hist.setdefault(mid, deque())
+            if FB_GOALS_ONLY:
+                self.goal_alert_check(m, now)
 
             # --- база ---
             tick = (m["minute"], m["s1"], m["s2"], m["c1"], m["c2"], m["p1"], m["x"], m["p2"],
