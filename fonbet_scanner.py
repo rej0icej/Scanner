@@ -3242,6 +3242,23 @@ def streak_lines(db):
     return out
 
 
+def odds_lines(db):
+    """Решения 🟢+🟡 по диапазонам кэфа: как часто заходили и сколько принесли (ставка 1 на каждое)."""
+    rows = [(odd, ok) for _, lvl, _, odd, ok in dec_log_rows(db) if lvl != "ПРОПУСК" and odd]
+    out = []
+    for lo, hi in ((1.0, 1.4), (1.4, 1.6), (1.6, 1.8), (1.8, 2.1), (2.1, 99)):
+        b = [(o, k) for o, k in rows if lo <= o < hi]
+        if len(b) < 5:
+            continue
+        n, w = len(b), sum(k for _, k in b)
+        roi = sum((o - 1) if k else -1 for o, k in b) / n * 100
+        need = sum(1 / o for o, _ in b) / n
+        name = f"{lo:.2f}–{hi:.2f}" if hi < 99 else f"от {lo:.2f}"
+        out.append(f"  кэф {name}: {n} ст., заходит {w / n:.0%} (нужно {need:.0%} для нуля), ROI {roi:+.0f}%"
+                   + (" ✅" if roi > 0 and n >= 30 else ""))
+    return out
+
+
 _STREAK_CACHE = {}
 
 
@@ -4985,6 +5002,7 @@ def bot_answer(text, sc, tt):
                 "/where — куда что приходит, /reset — отвязать чат\n"
                 "• обучение — насколько точны прогнозы по теннису и чему сканер научился\n"
                 "• сводка — все решения за сутки и проверка «серий»\n"
+                "• кэфы — на каких кэфах решения заходят и где в плюсе\n"
                 "• перешлите мне один или несколько прогнозов — выберу лучший («сброс» — заново)\n"
                 "• имя игрока или команды — подробно по матчу")
     if q in ("сброс", "reset pick", "заново"):
@@ -4995,6 +5013,15 @@ def bot_answer(text, sc, tt):
     ans = pick_best(text, dbs)
     if ans:
         return ans
+    if q in ("кэфы", "кэф", "коэффициенты", "odds"):
+        parts = []
+        for route, db in ([("tt", tt.db)] if getattr(tt, "db", None) else []) + ([("fb", sc.db)] if getattr(sc, "db", None) else []) \
+                + [(o.sport, o.db) for o in OTHERS] + ([("cyber", CY_REF[0].db)] if CY_REF else []):
+            ls = odds_lines(db)
+            if ls:
+                parts.append(f"💹 {ROUTE_NAMES.get(route, route)}\n" + "\n".join(ls))
+        return ("\n\n".join(parts) + "\n\nКэф ниже — заходит чаще, но платит меньше. Важно не «как часто», а ROI: "
+                "плюс — значит на этих кэфах сканер зарабатывает.") if parts else "Сыгравших решений с кэфом пока нет."
     if q in ("сводка", "итоги", "серии", "daily"):
         parts = []
         for route, db in ([("fb", sc.db)] if getattr(sc, "db", None) else []) + ([("tt", tt.db)] if getattr(tt, "db", None) else []) + [(o.sport, o.db) for o in OTHERS]:
