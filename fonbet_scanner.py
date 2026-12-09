@@ -3213,6 +3213,17 @@ def dec_summary(db):
     acc = [(lv, *src_acc(db, "Решение " + lv)) for lv in ("БРАТЬ", "ОСТОРОЖНО", "ПРОПУСК")]
     acc = [f"{DEC_ICON[lv]} {a:.0%} ({n})" for lv, a, n in acc if a is not None and n >= 5]
     out = ["Точность решений за всё время: " + " · ".join(acc)] if acc else []
+    # главное — не % угаданного, а деньги: ставка 1 на каждое решение по кэфу Фонбета
+    rows = dec_log_rows(db)
+    roi = []
+    for lv in ("БРАТЬ", "ОСТОРОЖНО", "ПРОПУСК"):
+        r = [x for x in rows if x[1] == lv and x[3]]
+        if len(r) >= 5:
+            pf = sum((x[3] - 1) if x[4] else -1 for x in r)
+            avg = sum(x[3] for x in r) / len(r)
+            roi.append(f"{DEC_ICON[lv]} {len(r)} ст., ср. кэф {avg:.2f}, ROI {pf / len(r):+.0%}")
+    if roi:
+        out.append("Если ставить 1 на каждое: " + " · ".join(roi))
     st = dec_roi_get(db)
     parts = [f"{DEC_RULE_NAME[r]}{' ◀' if r == DEC_RULE else ''}: {st[r][0]} ст., угадано {st[r][1] / st[r][0]:.0%}, "
              f"ROI {st[r][2] / st[r][0]:+.1%}" for r in ("ev", "p") if r in st and st[r][0] >= 5]
