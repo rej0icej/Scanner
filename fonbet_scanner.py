@@ -2679,11 +2679,25 @@ class TTScanner:
                     odd = f" @ {d['odd']}" if d.get("odd") else ""
                     if not d.get("odd") and d["lvl"] != "ПРОПУСК":
                         odd = odd_hint(d["p"])      # кэфа ещё нет — в каком диапазоне брать
-                    dg = "🐶 андердог · " if d["label"].startswith("🐶") else ""
+                    isdog = d["label"].startswith("🐶")
                     if d["key"][0] == "set":
-                        rows.append(f"{dg}{d['key'][1]}-й сет: {d['label'].split(' — ', 1)[-1]} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
+                        k, sd = d["key"][1], d["key"][2]
+                        nm = t["t1"] if sd == 1 else t["t2"]
+                        rows.append(f"{'🐶 андердог · ' if isdog else ''}{k}-й сет: {nm} {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
+                        if isdog and d["lvl"] != "ПРОПУСК":
+                            so = t["sets_odds"].get(k)
+                            fo = f" @ {so[1] if sd == 1 else so[0]}" if so else ""
+                            rows.append(f"   👉 ставить на {nm}{odd} (андердог) · фаворит {t['t2'] if sd == 1 else t['t1']}{fo}"
+                                        + (f" · у нас {pct(d['p'])}, у Фонбета {pct(1 / d['odd'])}" if d.get("odd") else ""))
                     else:
-                        rows.append(f"{dg}Тотал {d['label'].replace('🐶 ', '').replace('тотал очков ', '')}: {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
+                        lab = d["label"].replace("🐶 ", "").replace("тотал очков ", "")
+                        rows.append(f"{'↔️ против рынка · ' if isdog else ''}Тотал {lab}: {pct(d['p'])}{odd} → {DEC_ICON[d['lvl']]}")
+                        if isdog and d["lvl"] != "ПРОПУСК":
+                            sd = d["key"][2]
+                            oo = t.get("tunder") if sd == "ТБ" else t.get("tover")
+                            rows.append(f"   👉 ставить {lab}{odd} · Фонбет ждёт {'ТМ' if sd == 'ТБ' else 'ТБ'}"
+                                        + (f" @ {oo}" if oo else "")
+                                        + (f" · у нас {pct(d['p'])}, у Фонбета {pct(1 / d['odd'])}" if d.get("odd") else ""))
                 if not rows:
                     return
                 text = (f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, идёт {t['cur_no']}-й"
@@ -3176,7 +3190,11 @@ def pick2(fav, dog):
         ok = lambda c: c and len(c) > 4 and c[4] and CONTRA_ODD <= c[4] <= DOG_ODDS[1]
         ef = _edge(fav[1], fav[4]) if ok(fav) else -1
         ed = _edge(dog[1], dog[4]) if ok(dog) else -1
-        return ("🐶 " + dog[0],) + tuple(dog[1:]) if ed > ef and ed >= CONTRA_CARE else fav
+        pick, other = (dog, fav) if ed > ef and ed >= CONTRA_CARE else (fav, dog)
+        po, oo = (pick[4] if len(pick) > 4 else None), (other[4] if len(other) > 4 else None)
+        if po and oo and po > oo:           # андердог — по рынку: на кого кэф выше
+            return ("🐶 " + pick[0],) + tuple(pick[1:])
+        return pick
     if DEC_CLASSIC:
         return fav
     if e is not None and e * 100 >= DOG_EV and DOG_ODDS[0] <= dog[4] <= DOG_ODDS[1]:
@@ -3578,7 +3596,7 @@ PICK_TTL = 300           # сравниваются все, что пришли 
 _DEC_RE = re.compile(r"^(🟢 БРАТЬ|🟡 ОСТОРОЖНО): (.+?)(?: @ ([\d.]+))? \((\d+)%[^)]*\)")
 _SKIP_RE = re.compile(r"^⚪ ПРОПУСК — .*?\(лучшее: (.+?) (\d+)%(?: @ ([\d.]+))?\)")
 _SPORT_ICON = {"🏓": "tt", "⚽": "fb", "🏒": "hockey", "🎾": "tennis"}
-_SHORT_RE = re.compile(r"^(?:💰 |🐶 андердог · )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))?(?: · брать от [\d.]+(?: до [\d.]+)?)? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|⚪ ПРОПУСК)")
+_SHORT_RE = re.compile(r"^(?:💰 |🐶 андердог · |↔️ против рынка · )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))?(?: · брать от [\d.]+(?: до [\d.]+)?)? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|⚪ ПРОПУСК)")
 
 
 def pick_parse(text):
@@ -3593,7 +3611,7 @@ def pick_parse(text):
         if m and head:
             lvl = {"🟢": "БРАТЬ", "🟡": "ОСТОРОЖНО", "⚪": "ПРОПУСК"}[m.group(5)[:1]]
             label = (m.group(1) + (" — " + m.group(2).strip() if m.group(2).strip() else "")).strip()
-            if ln.startswith("🐶"):
+            if ln.startswith("🐶") or ln.startswith("↔️"):
                 label = "🐶 " + label
             out.append({"lvl": lvl, "label": label, "p": int(m.group(3)) / 100,
                         "odd": float(m.group(4)) if m.group(4) else None,
@@ -3767,7 +3785,7 @@ _MKT_CACHE = {}
 
 def mkt_type(label):
     l = label.lower()
-    if l.startswith("🐶"):
+    if l.startswith("🐶") and "тотал" not in l:
         return "андердог"
     if "тотал" in l or "больше" in l or "меньше" in l:
         return "тотал"
@@ -3841,8 +3859,17 @@ def dec_head(d):
     odd = f" @ {d['odd']}" if d.get("odd") else ""
     ev = f", EV {d['ev']:+.0f}%" if d.get("ev") is not None else ""
     raw = d.get("raw")
-    if raw is not None and abs(max(raw, 1 - raw) - d["p"]) >= 0.02:
-        ev += f"; без поправки на точность {pct(max(raw, 1 - raw))}"
+    rp = None if raw is None else (raw if d["p"] < 0.5 else max(raw, 1 - raw))
+    if rp is not None and abs(rp - d["p"]) >= 0.02:
+        ev += f"; без поправки на точность {pct(rp)}"
+    if d["lvl"] != "ПРОПУСК" and d["label"].startswith("🐶"):
+        lab = d["label"][2:].strip()
+        if "тотал" in lab:
+            return (f"{DEC_ICON[d['lvl']]} · ↔️ ПРОТИВ РЫНКА: {lab}{odd} ({pct(d['p'])}{ev})"
+                    + (f" · {d['why']}" if d.get("why") else ""))
+        what, _, name = lab.rpartition(" — ")
+        return (f"{DEC_ICON[d['lvl']]} · 🐶 АНДЕРДОГ — ставка на {name}{odd} ({what}, {pct(d['p'])}{ev})"
+                + (f" · {d['why']}" if d.get("why") else ""))
     if d["lvl"] == "ПРОПУСК":
         return (f"⚪ ПРОПУСК — {d.get('why') or 'явного перевеса нет'} (лучшее: {d['label']} {pct(d['p'])}{odd})")
     return f"{DEC_ICON[d['lvl']]}: {d['label']}{odd} ({pct(d['p'])}{ev})" + (f" · {d['why']}" if d.get("why") else "")
