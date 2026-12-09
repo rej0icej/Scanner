@@ -2932,17 +2932,9 @@ class TTScanner:
                     rows.insert(0, "👉 По сетам: " + " · ".join(
                         f"{d['key'][1]}-й{' (идёт)' if len(d['key']) > 3 else ''} — {(t['t1'] if d['key'][2] == 1 else t['t2']).split()[0]} {pct(d['p'])} {DEC_ICON[d['lvl']][:1]}"
                         for d in setd))
-                    # вероятный ход матча: текущие сеты + выбор по каждому следующему, пока кто-то не наберёт нужное
-                    path, a1, a2, need = [("П1" if x > y else "П2") for x, y in t["done"]], t["s1"], t["s2"], t.get("need", 3)
-                    fut_path = []
-                    for d in setd:
-                        if a1 >= need or a2 >= need:
-                            break
-                        w1 = d["key"][2] == 1
-                        a1, a2 = a1 + w1, a2 + (not w1)
-                        fut_path.append("П1" if w1 else "П2")
-                    if fut_path:
-                        rows.insert(1, f"🪜 Вероятный ход: {' '.join(path)}{' · ' if path else ''}[{' '.join(fut_path)}] → {a1}:{a2}")
+                fl = self.final_ladder(t, pr)
+                if fl:
+                    rows.insert(1 if setd else 0, fl)
                 near = [d for d in decs if d["key"][0] != "set" or d["key"][1] in (t["cur_no"], t["cur_no"] + 1)]
                 best = act0[0] if act0 else (max(near or decs, key=lambda d: d["p"]) if decs else None)
                 if best and not act0:
@@ -3229,6 +3221,39 @@ class TTScanner:
             self.settle_total(t)
             self.hist.add(t, t.get("risky", False), t.get("league", ""))
             self.learn.log_p0(t, self.p0.get(t["id"]))
+
+    def final_ladder(self, t, pr):
+        """Итоговая лесенка до конца матча: каждый следующий сет — модель + лесенка турнира + лесенка
+        каждого игрока + их очные, считая по ходу (после предполагаемого исхода предыдущего сета)."""
+        p, need = pr.get("point"), t.get("need", 3)
+        if p is None:
+            return None
+        base = tt_set_prob(0, 0, p)
+        seq = "".join("1" if a > b else "2" for a, b in t["done"])
+        sur = lambda n: str(n).split()[0]
+        steps, k = [], len(seq) + 1
+        names = {"лига": "турнир", "игроки": "игроки", "очные": "очные"}
+        while seq.count("1") < need and seq.count("2") < need and k <= 2 * need - 1:
+            if k == t["cur_no"] and t.get("started") and pr.get("set") is not None:
+                q, parts, live = pr["set"], {}, True           # идущий сет — по счёту в нём
+            else:
+                a, _ = self.hist.adjust(dict(t, done=[(11, 5) if c == "1" else (5, 11) for c in seq]), t["risky"])
+                q, parts, live = max(0.03, min(0.97, base + a)), dict(self.hist.parts), False
+                so = t["sets_odds"].get(k)
+                if so and so[0] and so[1] and k == len(t["done"]) + 1:
+                    q = BLEND * q + (1 - BLEND) * (1 / so[0]) / (1 / so[0] + 1 / so[1])
+            w = "1" if q >= 0.5 else "2"
+            sg = 1 if w == "1" else -1
+            comp = ", ".join(f"{names[x]} {sg * v * 100:+.0f}" for x, v in parts.items() if abs(v) >= 0.005)
+            steps.append(f"{'▶️' if live else ''}{k}-й {sur(t['t1'] if w == '1' else t['t2'])} {pct(max(q, 1 - q))}"
+                         + (f" ({comp})" if comp else ""))
+            seq += w
+            k += 1
+        if not steps:
+            return None
+        done = " ".join("П1" if c == "1" else "П2" for c in seq[:len(t["done"])])
+        return (f"🪜 Итоговая лесенка (турнир + игроки + очные): {done + ' · ' if done else ''}"
+                + " → ".join(steps) + f" → {seq.count('1')}:{seq.count('2')}")
 
     def final_row(self, t, d):
         """Итоговая оценка ставки на сет: рынок + лесенки лиги, игроков и очных — и как такие заходили."""
