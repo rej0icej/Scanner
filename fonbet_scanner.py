@@ -5567,6 +5567,53 @@ def dump_tt():
         json.dump(out, f, ensure_ascii=False, indent=1)
 
 
+CYBER_SPORT_RE = re.compile(r"кибер|esport|e-sport|киберспорт|fifa|fc 2\d|nba ?2k|nhl ?2\d|виртуал|virtual|"
+                            r"counter|cs ?2|dota|valorant|league of legends|mortal|tekken|efootball|ufc ?\d", re.I)
+
+
+def dump_cyber():
+    """Разведка «игр 24/7»: какие кибер- и виртуальные виды есть в линии Фонбета, сколько live, какие кэфы."""
+    feed, line = Feed(), Line()
+    d, full = feed.fetch()
+    line.apply(d, full)
+    sp = line.sports
+    def root(i):
+        seen = 0
+        while sp.get(i, {}).get("parentId") and seen < 10:
+            i, seen = sp[i]["parentId"], seen + 1
+        return i
+    groups = {}
+    for e in line.events.values():
+        if e.get("parentId"):
+            continue
+        sid = e.get("sportId")
+        lg = str(sp.get(sid, {}).get("name", ""))
+        rt = str(sp.get(root(sid), {}).get("name", ""))
+        nick = bool(CYBER_NICK.search(str(e.get("team1", ""))) or CYBER_NICK.search(str(e.get("team2", ""))))
+        if not (CYBER_SPORT_RE.search(lg) or CYBER_SPORT_RE.search(rt) or nick):
+            continue
+        key = f"{rt} / {re.sub(r'[.,].*', '', lg)[:40]}" + (" (ники игроков)" if nick else "")
+        g = groups.setdefault(key, {"live": 0, "pre": 0, "ex": [], "f": 0, "kids": 0})
+        live = str(e.get("place", "")).lower() == "live"
+        g["live" if live else "pre"] += 1
+        g["f"] = max(g["f"], len(line.factors.get(e["id"], {})))
+        g["kids"] = max(g["kids"], sum(1 for k in line.events.values() if k.get("parentId") == e["id"]))
+        if live and len(g["ex"]) < 2:
+            m = line.miscs.get(e["id"]) or {}
+            g["ex"].append(f"{e.get('team1')} – {e.get('team2')} {m.get('score1', '')}:{m.get('score2', '')} "
+                           f"{str(m.get('comment', ''))[:40]} {m.get('timerSeconds', '')}")
+    if not groups:
+        print("Кибер- и виртуальных видов в линии сейчас не нашёл.")
+        return
+    print(f"Игры 24/7 в линии Фонбета ({datetime.now():%H:%M}):")
+    for k, g in sorted(groups.items(), key=lambda kv: -(kv[1]["live"] * 1000 + kv[1]["pre"])):
+        print(f"\n▶ {k}\n  live {g['live']} · до начала {g['pre']} · кэфов до {g['f']} · подсобытий до {g['kids']}")
+        for x in g["ex"]:
+            print(f"   {x}")
+    with open(os.path.join(DIR, "cyber_dump.json"), "w", encoding="utf-8") as f:
+        json.dump(groups, f, ensure_ascii=False, indent=1)
+
+
 def apply_cfg():
     global TG_TOKEN, BANK, INTERVAL, IDLE_GAP, BOARD_EVERY
     cfg = load_cfg()
@@ -5655,7 +5702,7 @@ if __name__ == "__main__":
         BOARD = False
         C = {k: "" for k in C}
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "sets": sets_report, "tg": tg_check,
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "tg": tg_check,
          "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check, "api": api_check, "daily": daily_cmd}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
