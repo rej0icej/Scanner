@@ -75,7 +75,9 @@ TT_ON = True             # сканировать настольный тенн�
 TT_EV_MIN = 8            # value по теннису — от +8% (модель проще, порог выше)
 TT_ODDS = (1.30, 4.00)
 TT_MIN_POINTS = 18       # не считать value, пока в матче сыграно меньше очков
-TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель
+TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель (подбирается сам по базе)
+TT_PRIOR_GRID = (15, 25, 40, 60, 90, 130)
+TT_PRIOR_MIN = 300       # сыгранных сетов в базе, после которых вес подбирается автоматически
 TT_RUN = 5               # СЕРИЯ: столько очков подряд
 SPORTS_ON = {"hockey": True, "tennis": True}   # хоккей и большой теннис (бета)
 # Большой теннис: только эти турниры (все покрытия, одиночки и пары). Пусто () — все турниры.
@@ -1864,9 +1866,49 @@ class TTLearn:
                 db.execute(f"ALTER TABLE tt_pred ADD COLUMN {col} REAL DEFAULT 0")
             except sqlite3.Error:
                 pass
+        db.execute("CREATE TABLE IF NOT EXISTS tt_p0(id INTEGER PRIMARY KEY, ts REAL, p0 REAL, sets TEXT)")
         self.w, self.n, self.bias, self.fit_ts, self.rep_ts = {}, {}, {}, 0, time.time()
         self.vroi = {}
+        self.prior_info = None
         self.fit()
+
+    def log_p0(self, t, p0):
+        if p0 is None or not t.get("done"):
+            return
+        self.db.execute("INSERT OR IGNORE INTO tt_p0 VALUES(?,?,?,?)",
+                        (t["id"], time.time(), round(p0, 5), " ".join(f"{a}-{b}" for a, b in t["done"])))
+
+    def tune_prior(self):
+        """Какой вес оценки до матча точнее угадывал следующий сет в прошлых матчах — тот и берём."""
+        global TT_PRIOR
+        rows = self.db.execute("SELECT p0, sets FROM tt_p0 ORDER BY ts DESC LIMIT 4000").fetchall()
+        data = []
+        for p0, sets in rows:
+            try:
+                sc = [tuple(map(int, x.split("-"))) for x in sets.split()]
+            except ValueError:
+                continue
+            pa = pb = 0
+            for a, b in sc:
+                if pa + pb:
+                    data.append((p0, pa, pb, 1.0 if a > b else 0.0))
+                pa, pb = pa + a, pb + b
+        if len(data) < TT_PRIOR_MIN:
+            self.prior_info = (TT_PRIOR, len(data), None)
+            return
+        err = {}
+        for w in TT_PRIOR_GRID:
+            e = 0.0
+            for p0, pa, pb, y in data:
+                q = tt_set_prob(0, 0, (w * p0 + pa) / (w + pa + pb))
+                e += (q - y) ** 2
+            err[w] = e / len(data)
+        best = min(err, key=err.get)
+        if err[best] < err.get(TT_PRIOR, 9) - 0.0005:     # меняем, только если реально точнее
+            if best != TT_PRIOR:
+                print(f"🏓 вес оценки до матча: {TT_PRIOR} → {best} очков (по {len(data)} сетам)", flush=True)
+            TT_PRIOR = best
+        self.prior_info = (TT_PRIOR, len(data), err)
 
     @staticmethod
     def ctx(t):
@@ -1906,6 +1948,10 @@ class TTLearn:
                         "WHERE id=? AND kind='tover' AND y IS NULL", (total, mid))
 
     def fit(self):
+        try:
+            self.tune_prior()
+        except Exception as e:
+            LOG.append(f"⚠️ подбор веса: {e}")
         for kind in ("set", "match", "tover"):
             rows = self.db.execute("SELECT pm, pk, y, c1, c2 FROM tt_pred WHERE kind=? AND y IS NOT NULL "
                                    "ORDER BY ts DESC LIMIT 6000", (kind,)).fetchall()
@@ -2053,6 +2099,13 @@ class TTLearn:
             roi = pnl / st * 100 if st else 0
             out.append(f"VALUE {g}: ставок {n}, ROI {roi:+.1f}%"
                        + (" → 🔇 в Telegram не шлю, пока не выйдет в плюс" if self.muted(g) else ""))
+        pi = self.prior_info
+        if pi:
+            if pi[2] is None:
+                out.append(f"Вес оценки до матча: {pi[0]} очков (подбор начнётся после {TT_PRIOR_MIN} сетов, сейчас {pi[1]})")
+            else:
+                out.append(f"Вес оценки до матча: {pi[0]} очков, подобран по {pi[1]} сетам · ошибка: "
+                           + ", ".join(f"{w}: {e:.4f}" for w, e in pi[2].items()))
         return "\n".join(out)
 
 
@@ -2741,6 +2794,7 @@ class TTScanner:
             self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
             self.settle_total(t)
             self.hist.add(t, t.get("risky", False), t.get("league", ""))
+            self.learn.log_p0(t, self.p0.get(t["id"]))
 
     def track_set(self, t, i, a, b):
         """Итог прогноза на сет: прошло или нет — сразу, как сет закончился."""
@@ -2800,6 +2854,7 @@ class TTScanner:
             self._settle(t, "ТТ Матч", t["s1"] > t["s2"])
         self.settle_total(t)
         self.hist.add(t, t.get("risky", False), t.get("league", ""))
+        self.learn.log_p0(t, self.p0.get(t["id"]))
         self.p0.pop(t["id"], None)
         self.fut_cache.pop(t["id"], None)
         self.tot_cache.pop(t["id"], None)
