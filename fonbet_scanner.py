@@ -2873,6 +2873,9 @@ class TTScanner:
                     fr = self.final_row(t, d)
                     if fr:
                         finals.append(fr)
+                all_decs = decs                          # для статистики и итогов — все, и тотал тоже
+                if not TT_TOTAL_CHAT:
+                    decs = [d for d in decs if d["key"][0] != "tot"]   # в чат тотал не шлём
                 rows = []
                 for d in decs:
                     odd = f" @ {d['odd']}" if d.get("odd") else ""
@@ -2912,7 +2915,7 @@ class TTScanner:
                     for sd, nm, pp in ((1, t["t1"], w), (2, t["t2"], 1 - w)):
                         o = so[sd - 1] if so else None
                         opts.append((f"{k}-й сет — {nm}", pp, o, ("set", k, sd)))
-                if pr.get("total"):
+                if pr.get("total") and TT_TOTAL_CHAT:
                     T = pr["total"]
                     try:
                         L = float(T["line"])
@@ -2974,7 +2977,7 @@ class TTScanner:
                 if not is_quiet(dec):
                     tr["act"] = True
                 if short:
-                    tr["dec"] = dec_merge(tr.get("dec", []), decs)    # одна ставка на рынок, последняя
+                    tr["dec"] = dec_merge(tr.get("dec", []), all_decs)    # одна ставка на рынок, последняя
                 elif dec:
                     tr.setdefault("dec", []).append(dec)
                 for k, (pl, w, _) in fut:
@@ -3156,7 +3159,7 @@ class TTScanner:
             if cur.rowcount and TT_SHORT:
                 lv = "🟡 ОСТОРОЖНО" if t["risky"] else "🟢 БРАТЬ"
                 self.send(t, "VALUE", f"{self.short_head(t)}\n💰 Тотал {sel} {t['tline']}: {pct(p)} @ {odd} "
-                          f"(EV +{ev:.0f}%) → {lv}", (t["id"], "total", sel), short=True)
+                          f"(EV +{ev:.0f}%) → {lv}", (t["id"], "total", sel), short=True, quiet=not TT_TOTAL_CHAT)
             elif cur.rowcount:
                 self.send(t, "VALUE", f"{sel} {t['tline']} очков за матч @ {odd}\n"
                           f"вероятность {pct(p)} (модель {pct(pmod)}, рынок {pct(pmkt)}); ждём ~{T['mean']:.0f} очков\n"
@@ -3174,7 +3177,7 @@ class TTScanner:
             pnl = stake * (odd - 1) if win else -stake
             self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
                             (t["s1"], t["s2"], "WIN" if win else "LOSE", round(pnl, 2), rowid))
-            if not self.v_muted("ТТ Тотал"):
+            if TT_TOTAL_CHAT and not self.v_muted("ТТ Тотал"):
                 self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({sel} {ln}, было {total}): {pnl:+.0f}",
                              route="tt")
 
@@ -3309,7 +3312,7 @@ class TTScanner:
         lines = [f"🏁 🏓 ИТОГ МАТЧА · {t['t1']} – {t['t2']}",
                  f"Счёт по сетам {t['s1']}:{t['s2']}, очков всего {pts}"]
         lines += sets_summary(tr, "сет", t["t1"], t["t2"], f"{t['s1']}:{t['s2']}")
-        if tr.get("total"):
+        if tr.get("total") and TT_TOTAL_CHAT:
             L, over = tr["total"]
             try:
                 L = float(L)
@@ -3325,7 +3328,8 @@ class TTScanner:
             lines.append(f"{'✅' if winner == fav else '❌'} Матч: прогноз {fav} {pct(pf)} — выиграл {winner}")
         facts = {"final": True, "set": {j: (1 if x > y else 2) for j, (x, y) in enumerate(t["done"], start=1)},
                  "match": 1 if t["s1"] > t["s2"] else 2, "tot": pts if len(t["done"]) == t["s1"] + t["s2"] else None}
-        dl = [x for x in act_dl(dec_report(self.db, tr, facts)) if "не сыграло" not in x]
+        dl = [x for x in act_dl(dec_report(self.db, tr, facts)) if "не сыграло" not in x
+              and (TT_TOTAL_CHAT or "тотал" not in x.lower())]       # тотал считаем молча
         if QUIET_SKIP and not dl:
             return              # на тотал/матч ставки не было (итоги сетов уже пришли) — молча
         lines = lines[:2] + [x for x in lines[2:] if x.startswith(("Сеты: угадано", "✅ Тотал", "❌ Тотал"))]
@@ -4321,6 +4325,7 @@ def lad_report(db):
     return "\n".join(out)
 
 
+TT_TOTAL_CHAT = False   # тотал очков в настольном теннисе: в чат не шлём, считаем и учимся молча
 COIN = 0.53     # ниже — это монетка: такую «ставку» не показываем и итог по ней не шлём
 
 
