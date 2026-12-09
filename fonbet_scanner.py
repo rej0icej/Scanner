@@ -1692,6 +1692,11 @@ class TTScanner:
         self.fut_cache, self.tot_cache = {}, {}
         self.adj = {}        # (id, сет) -> (поправка, объяснения, p с поправкой)
         self.learn = TTLearn(db)
+        self.total_bet = set()
+        # чистка: раньше на тотал матча могло записаться несколько ставок (на каждую новую линию) — оставляем первую
+        db.execute("""DELETE FROM bets WHERE market='ТТ Тотал' AND rowid NOT IN
+                      (SELECT min(rowid) FROM bets WHERE market='ТТ Тотал' GROUP BY id)""")
+        db.commit()
 
     def segments(self, line):
         roots = {i for i, s_ in line.sports.items() if "настольный теннис" in str(s_.get("name", "")).lower()}
@@ -2137,6 +2142,11 @@ class TTScanner:
                               (t["id"], market, sel))
 
     def total_value(self, t, T):
+        # одна ставка на тотал за матч: линия двигается, но повторно (на другой линии или на ТМ после ТБ) не ставим
+        if t["id"] in self.total_bet or self.db.execute(
+                "SELECT 1 FROM bets WHERE id=? AND market='ТТ Тотал' LIMIT 1", (t["id"],)).fetchone():
+            self.total_bet.add(t["id"])
+            return
         for sel, odd, pmod, pmkt in (("ТБ", t["tover"], T["over"], T["mkt"]),
                                      ("ТМ", t["tunder"], 1 - T["over"], 1 - T["mkt"])):
             p = BLEND * pmod + (1 - BLEND) * pmkt
@@ -2150,6 +2160,7 @@ class TTScanner:
                                   (time.time(), t["id"], f"🏓 {t['t1']} - {t['t2']}", "ТТ Тотал", sel, t["tline"],
                                    odd, round(p, 4), round(ev, 1), stake, t["cur_no"], t["s1"], t["s2"],
                                    odd, None, None, None, None))
+            self.total_bet.add(t["id"])
             if cur.rowcount:
                 self.send(t, "VALUE", f"{sel} {t['tline']} очков за матч @ {odd}\n"
                           f"вероятность {pct(p)} (модель {pct(pmod)}, рынок {pct(pmkt)}); ждём ~{T['mean']:.0f} очков\n"
