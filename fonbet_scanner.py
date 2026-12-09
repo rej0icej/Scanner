@@ -57,6 +57,9 @@ KELLY_FRAC, MAX_STAKE = 0.25, 0.02
 # --- Вероятности и «наблюдение как человек» ---
 BOARD = True             # живое табло на экране (обновляется само); False — просто лента сигналов
 BOARD_EVERY = 1          # перерисовывать табло раз в N секунд
+# Режим нагрузки (выбирается в setup): макс — без перерыва; норма — раз в секунду; эконом — раз в 2 с, табло реже
+LOAD_MODES = {"макс": (0, 0.2, 1), "норма": (1, 0.5, 3), "эконом": (2, 1.0, 10)}   # INTERVAL, IDLE_GAP, BOARD_EVERY
+KEEP_DAYS = 7            # тики (поминутная история кэфов) старше 7 дней удаляются сами — база не разрастается
 SHIFT_PP, SHIFT_WINDOW = 15, 300     # ПЕРЕВЕС: шанс забить следующий гол вырос на 15 п.п. за 5 мин без гола
 GOAL_ALERT = 0.40        # ГОЛ НАЗРЕВАЕТ (обученный): шанс гола за 10 мин >= 40% ...
 GOAL_EDGE = 0.07         # ... и выше, чем у букмекера, на 7 п.п.
@@ -2895,6 +2898,7 @@ def run():
     tg.send("✅ Сканер запущен. Напишите мне «тт», «футбол» или имя игрока/команды — пришлю шансы.")
     tg.listen(lambda text: bot_answer(text, sc, tt))
     last_status, last_board, fails = 0, 0, 0
+    last_clean = 0
     while True:
         t0 = time.time()
         try:
@@ -2919,6 +2923,14 @@ def run():
                 except Exception as e:
                     LOG.append(f"{datetime.now():%H:%M} ⚠️ {o.icon}: {e!r}"[:90])
             fails = 0
+            if time.time() - last_clean > 86400:
+                last_clean = time.time()
+                for d_ in [sc.db] + ([tt.db] if tt else []) + [o.db for o in others]:
+                    try:
+                        d_.execute("DELETE FROM ticks WHERE ts < ?", (time.time() - KEEP_DAYS * 86400,))
+                        d_.commit()
+                    except sqlite3.Error:
+                        pass
             if BOARD and time.time() - last_board >= BOARD_EVERY:
                 last_board = time.time()
                 print(render_board(sc, tt, feed), flush=True)
@@ -3098,6 +3110,12 @@ def setup():
             cfg["sports"] = sel
         else:
             print(f"{C['y']}Не понял — оставляю как есть.{C['x']}")
+    v = input(f"Режим нагрузки: макс / норма / эконом (сейчас: {cfg.get('load', 'макс')}; "
+              f"если телефон греется или тормозит — норма или эконом): ").strip().lower()
+    if v in LOAD_MODES:
+        cfg["load"] = v
+    elif v:
+        print(f"{C['y']}Не понял — оставляю как есть.{C['x']}")
     bots = cfg.setdefault("bots", {})
     print("\nОтдельный бот для каждого вида спорта (Enter — оставить как есть; «-» — убрать, слать основным):")
     for r in BOT_ROUTES:
@@ -3288,6 +3306,27 @@ def tg_check():
         print(f"  {nm}: {own} → {'своя группа' if chats.get(rr) else 'личный чат'}")
 
 
+def clean_db(quiet=False):
+    """Удалить старые тики (история кэфов) и сжать базы — сканер работает быстрее, файл меньше."""
+    cut = time.time() - KEEP_DAYS * 86400
+    for name in ("football", "tt", "hockey", "tennis"):
+        path = os.path.join(DIR, f"fonbet_{name}.db")
+        if not os.path.exists(path):
+            continue
+        before = os.path.getsize(path)
+        db = sqlite3.connect(path)
+        try:
+            n = db.execute("DELETE FROM ticks WHERE ts < ?", (cut,)).rowcount
+            db.commit()
+            if not quiet:
+                db.execute("VACUUM")
+        except sqlite3.Error:
+            n = 0
+        db.close()
+        if not quiet:
+            print(f"{name}: удалено старых записей {n}, файл {before / 1e6:.1f} → {os.path.getsize(path) / 1e6:.1f} МБ")
+
+
 def learn_report():
     db = db_open("tt")
     L = TTLearn(db)
@@ -3355,8 +3394,10 @@ def dump_tt():
 
 
 def apply_cfg():
-    global TG_TOKEN, BANK
+    global TG_TOKEN, BANK, INTERVAL, IDLE_GAP, BOARD_EVERY
     cfg = load_cfg()
+    if cfg.get("load") in LOAD_MODES:
+        INTERVAL, IDLE_GAP, BOARD_EVERY = LOAD_MODES[cfg["load"]]
     TG_TOKEN = cfg.get("token") or TG_TOKEN
     BANK = cfg.get("bank") or BANK
 
@@ -3366,6 +3407,6 @@ if __name__ == "__main__":
     apply_cfg()
     try:
         {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "sets": sets_report, "tg": tg_check,
-         "learn": learn_report}.get(cmd, run)()
+         "learn": learn_report, "clean": clean_db}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
