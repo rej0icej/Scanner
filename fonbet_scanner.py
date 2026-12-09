@@ -71,6 +71,10 @@ TT_ODDS = (1.30, 4.00)
 TT_MIN_POINTS = 18       # не считать value, пока в матче сыграно меньше очков
 TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель
 TT_RUN = 5               # СЕРИЯ: столько очков подряд
+SPORTS_ON = {"hockey": True, "tennis": True}   # хоккей и большой теннис (бета)
+ROUTE_NAMES = {"fb": "⚽ футбол", "tt": "🏓 настольный теннис", "hockey": "🏒 хоккей", "tennis": "🎾 большой теннис",
+               "hot": "🔥 только важное (копия)"}
+ROUTE_CMDS = {"/football": "fb", "/tt": "tt", "/hockey": "hockey", "/tennis": "tennis", "/hot": "hot"}
 TT_TG_KINDS = None        # None = в Telegram всё; можно ограничить, напр. {"VALUE", "ПРОГНОЗ"}
 HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
 FORECASTS = "all"        # прогнозы в Telegram: "all" — все, "hot" — только с 🔥, "off" — не слать
@@ -92,7 +96,11 @@ TT_RISKY = ["лига про", "setka", "tt cup", "win cup", "tt elite", "pro le
 # =========================================================
 
 DIR = os.path.dirname(os.path.abspath(__file__))
-DB_FILE = os.path.join(DIR, "fonbet.db")
+DB_FILE = os.path.join(DIR, "fonbet.db")          # старая общая база (переносится автоматически)
+
+
+def db_path(name):
+    return os.path.join(DIR, f"fonbet_{name}.db")
 CFG_FILE = os.path.join(DIR, "fonbet_cfg.json")
 UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 "
       "(KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1")
@@ -174,6 +182,7 @@ def discover_hosts():
 
 LOG = deque(maxlen=8)     # последние события для табло
 TG_REF = []               # Telegram для строки статуса на табло
+OTHERS = []               # хоккей / большой теннис — для табло и ответов бота
 
 
 def emit(text):
@@ -344,8 +353,13 @@ class Line:
 
 
 # ---------------------- база ----------------------
-def db_open():
-    db = sqlite3.connect(DB_FILE)
+def db_open(name="football"):
+    """Своя база на каждый вид спорта: fonbet_football.db, fonbet_tt.db, fonbet_hockey.db, fonbet_tennis.db."""
+    path = db_path(name)
+    if not os.path.exists(path) and name in ("football", "tt") and os.path.exists(DB_FILE):
+        import shutil
+        shutil.copyfile(DB_FILE, path)      # перенос старой общей базы
+    db = sqlite3.connect(path)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS matches(id INTEGER PRIMARY KEY, t1 TEXT, t2 TEXT, league TEXT,
         first_ts REAL, last_ts REAL, minute INT, s1 INT, s2 INT, c1 INT, c2 INT);
@@ -405,9 +419,40 @@ class Telegram:
                 return self.cfg["chat_id"]
         return None
 
-    def send(self, text):
+    def send(self, text, route=None, chat=None):
+        """route: fb / tt / hockey / tennis — в свой чат (если назначен командой), иначе в личный."""
         if self.ok:
-            self.q.put(text)
+            self.q.put((text, route, chat))
+
+    def target(self, route, chat):
+        if chat:
+            return chat
+        return (self.cfg.get("chats") or {}).get(route) or self.cfg.get("chat_id")
+
+    def owner(self):
+        o = self.cfg.get("owner")
+        if o:
+            return o
+        c = self.cfg.get("chat_id")
+        return c if c and c > 0 else None
+
+    def command(self, cmd, cid):
+        chats = self.cfg.setdefault("chats", {})
+        if cmd in ROUTE_CMDS:
+            r = ROUTE_CMDS[cmd]
+            chats[r] = cid
+            save_cfg(self.cfg)
+            return f"✅ Теперь сюда: {ROUTE_NAMES[r]}"
+        if cmd == "/reset":
+            for r in [r for r, c in chats.items() if c == cid]:
+                chats.pop(r)
+            save_cfg(self.cfg)
+            return "✅ Этот чат больше ничего не получает (всё — в личный чат с ботом)"
+        if cmd == "/where":
+            return "Куда что приходит:\n" + "\n".join(
+                f"{ROUTE_NAMES[r]}: {'отдельный чат' if chats.get(r) else 'личный чат'}"
+                + (" ← этот" if chats.get(r) == cid else "") for r in ROUTE_NAMES)
+        return None
 
     def listen(self, handler):
         """Отвечать на сообщения владельца: «тт», «футбол», имя команды/игрока."""
@@ -435,20 +480,22 @@ class Telegram:
                 for u in res:
                     offset = u["update_id"] + 1
                     msg = u.get("message") or {}
-                    cid, text = msg.get("chat", {}).get("id"), msg.get("text")
+                    chat = msg.get("chat", {})
+                    cid, text, frm = chat.get("id"), msg.get("text"), (msg.get("from") or {}).get("id")
                     if not cid or not text:
                         continue
-                    if not self.cfg.get("chat_id"):
-                        self.cfg["chat_id"] = cid
+                    if not self.cfg.get("chat_id") and chat.get("type") == "private":
+                        self.cfg["chat_id"], self.cfg["owner"] = cid, frm
                         save_cfg(self.cfg)
-                        self.q.put("✅ Чат найден, теперь сигналы будут приходить сюда.")
-                    if cid != self.cfg["chat_id"]:
-                        continue          # чужим не отвечаем
+                        self.q.put(("✅ Чат найден, теперь сигналы будут приходить сюда.", None, cid))
+                    if not frm or frm != self.owner():
+                        continue          # чужим не отвечаем (и в группах — только вам)
+                    cmd = text.strip().split()[0].split("@")[0].lower()
                     try:
-                        ans = handler(text)
+                        ans = self.command(cmd, cid) or handler(text)
                     except Exception as e:
                         ans = f"Ошибка: {e!r}"
-                    self.q.put(ans[:4000])
+                    self.q.put((ans[:4000], None, cid))
             except urllib.error.HTTPError as e:
                 if e.code == 409:          # другой экземпляр сканера тоже слушает бота
                     self.err = "409: сканер запущен дважды? Закройте лишний"
@@ -459,22 +506,30 @@ class Telegram:
     def worker(self):
         while True:
             try:
-                text = self.q.get(timeout=5)
+                item = self.q.get(timeout=5)
+                if isinstance(item, str):
+                    item = (item, None, None)
             except queue.Empty:
-                text = None
+                item = None
             try:
-                cid = self.chat_id()
+                own = self.chat_id()
             except Exception as e:
-                cid, self.err = None, f"нет связи: {e}"
-            if not cid:
-                if text:
-                    self.wait = (self.wait + [text])[-20:]      # отправим, когда узнаем чат
-                if not self.err.startswith("нет связи"):
-                    self.err = "напишите боту любое сообщение"
-                continue
-            batch = self.wait + ([text] if text else [])
+                own, self.err = None, f"нет связи: {e}"
+            batch = self.wait + ([item] if item else [])
             self.wait = []
-            for msg in batch:
+            sends = []
+            for text, route, chat in batch:
+                tgt = self.target(route, chat) if own or chat or (self.cfg.get("chats") or {}).get(route) else None
+                if not tgt:
+                    self.wait = (self.wait + [(text, route, chat)])[-20:]   # отправим, когда узнаем чат
+                    continue
+                sends.append((tgt, text))
+                hot = (self.cfg.get("chats") or {}).get("hot")
+                if hot and hot != tgt and text.startswith("🔥"):
+                    sends.append((hot, text))
+            if self.wait and not own and not self.err.startswith("нет связи"):
+                self.err = "напишите боту любое сообщение"
+            for cid, msg in sends:
                 for attempt in range(3):
                     try:
                         res = self.api("sendMessage", chat_id=cid, text=msg[:4000], disable_web_page_preview="true")
@@ -493,7 +548,12 @@ class Telegram:
                             time.sleep(5)
                         elif e.code in (400, 403):      # чат неверный/бот заблокирован — узнаем чат заново
                             if "chat not found" in desc or e.code == 403:
-                                self.cfg.pop("chat_id", None)
+                                chats = self.cfg.get("chats") or {}
+                                if cid == self.cfg.get("chat_id"):
+                                    self.cfg.pop("chat_id", None)
+                                for r in [r for r, c in chats.items() if c == cid]:
+                                    chats.pop(r)          # бота убрали из группы — шлём в личный чат
+                                save_cfg(self.cfg)
                             break
                     except Exception as e:
                         self.err = f"нет связи: {e}"
@@ -761,12 +821,12 @@ def lam_from_total(line, goals, p_over):
     return (lo + hi) / 2
 
 
-def fb_probs(m, st=None):
+def fb_probs(m, st=None, full=94):
     """Сколько ещё голов ждать и кто забьёт следующий: по кэфам Фонбета (+ xG Highlightly, если есть)."""
     minute = m["minute"]
     if minute is None:
         return None
-    rem = max(1.0, 94 - minute)
+    rem = max(0.5, full - minute)
     lam, src = None, "по кэфам"
     if m["tline"] and m["tover"] and m["tunder"]:
         try:
@@ -775,7 +835,7 @@ def fb_probs(m, st=None):
         except (ValueError, ZeroDivisionError):
             lam = None
     if lam is None:
-        lam, src = PRIOR_GOALS / 90 * rem, "по среднему"
+        lam, src = (PRIOR_GOALS / 90 if full > 70 else 5.5 / 60) * rem, "по среднему"
     share = 0.5
     if m["p1"] and m["x"] and m["p2"]:
         inv = [1 / m["p1"], 1 / m["x"], 1 / m["p2"]]
@@ -864,21 +924,25 @@ def fb_scores(s1, s2, lh, la, k=3):
     return sorted(d.items(), key=lambda kv: -kv[1])[:k]
 
 
-def fb_forecast_text(m, title):
+def fb_forecast_text(m, title, full=94):
     """Прогноз вперёд по матчу: исход, голы, первый/следующий гол, тотал, вероятный счёт."""
-    pr = m.get("pr") or fb_probs(m)
+    pr = m.get("pr") or fb_probs(m, full=full)
     if not pr:
         return None
     lh, la = pr["lam"] * pr["share"], pr["lam"] * (1 - pr["share"])
     ph, pd, pa = outcome(m["s1"], m["s2"], lh, la)
-    rem = max(1.0, 94 - (m["minute"] or 0))
+    rem = max(0.5, full - (m["minute"] or 0))
     nxt = "Первый гол" if m["s1"] + m["s2"] == 0 else "Следующий гол"
     lines = [f"Исход: {m['t1']} {pct(ph)} · ничья {pct(pd)} · {m['t2']} {pct(pa)}",
              f"Ждём ещё ~{pr['lam']:.1f} гола. {nxt}: {m['t1']} {pct(pr['home'])} · {m['t2']} {pct(pr['away'])}"
              f" · не будет {pct(pr['none'])}"]
     g = pr.get("goal")
     p10 = g["p10"] if g else pr["g10"]
-    lines.append(f"Гол за 10 мин: {pct(p10)} · за 15 мин: {pct(horizon(p10, 15, rem))}" + (" 🧠" if g else ""))
+    if full < 70:
+        p10 = 1 - math.exp(-pr["lam"] * min(10.0, rem) / rem)
+        lines.append(f"Гол за 5 мин: {pct(horizon(p10, 5, rem))} · за 10 мин: {pct(p10)}")
+    else:
+        lines.append(f"Гол за 10 мин: {pct(p10)} · за 15 мин: {pct(horizon(p10, 15, rem))}" + (" 🧠" if g else ""))
     goals = m["s1"] + m["s2"]
     try:
         L = float(m["tline"]) if m.get("tline") else goals + math.floor(pr["lam"]) + 0.5
@@ -1318,7 +1382,7 @@ class TTScanner:
             else:
                 note = "" if hot else "\nℹ️ Для сведения, не совет на ставку"
                 self.tg.send(f"{'🔥 ВАЖНО · ' if hot else ''}🏓 {kind}\n{head}\n{t['league']}{risky}\n{text}"
-                             + (f"\n{pl}" if pl and kind != "ПРОГНОЗ" else "") + note)
+                             + (f"\n{pl}" if pl and kind != "ПРОГНОЗ" else "") + note, route="tt")
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (time.time(), t["id"], "ТТ " + kind, "", t["cur_no"], t["s1"], t["s2"], text))
         return True
@@ -1731,7 +1795,7 @@ class TTScanner:
             pnl = stake * (odd - 1) if win else -stake
             self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
                             (t["s1"], t["s2"], "WIN" if win else "LOSE", round(pnl, 2), rowid))
-            self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({sel} {ln}, было {total}): {pnl:+.0f}")
+            self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({sel} {ln}, было {total}): {pnl:+.0f}", route="tt")
 
     def _settle(self, t, market, winner1):
         rows = self.db.execute("SELECT rowid, sel, odd, stake FROM bets WHERE id=? AND market=? AND result IS NULL",
@@ -1741,7 +1805,7 @@ class TTScanner:
             pnl = stake * (odd - 1) if win else -stake
             self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
                             (t["s1"], t["s2"], "WIN" if win else "LOSE", round(pnl, 2), rowid))
-            self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({market}): {pnl:+.0f}")
+            self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({market}): {pnl:+.0f}", route="tt")
 
     def settle_sets(self, t, prev):
         for i, (a, b) in enumerate(t["done"], start=1):
@@ -1762,6 +1826,230 @@ class TTScanner:
         self.p0.pop(t["id"], None)
         self.fut_cache.pop(t["id"], None)
         self.tot_cache.pop(t["id"], None)
+
+
+# ---------------------- хоккей и большой теннис (бета) ----------------------
+def hockey_minute(misc, parts, now=None):
+    """Минута хоккейного матча (0–60, дальше — овертайм) из таймера Фонбета."""
+    now = time.time() if now is None else now
+    sec, ts = misc.get("timerSeconds"), misc.get("timerUpdateTimestampMsec")
+    if sec is None:
+        return None
+    el = int(sec) + (max(0.0, now - ts / 1000) if ts and misc.get("timerDirection", 1) == 1 else 0)
+    mins = el / 60
+    if len(parts) >= 2 and int(sec) <= 1260:      # таймер считает только текущий период
+        mins += 20 * (len(parts) - 1)
+    return min(70, int(mins))
+
+
+def tennis_match_prob(a, b, s, need):
+    memo = {}
+
+    def g(x, y):
+        if x >= need:
+            return 1.0
+        if y >= need:
+            return 0.0
+        if (x, y) not in memo:
+            memo[(x, y)] = s * g(x + 1, y) + (1 - s) * g(x, y + 1)
+        return memo[(x, y)]
+    return g(a, b)
+
+
+def tennis_set_p(a, b, p_match, need):
+    lo, hi = 0.02, 0.98
+    for _ in range(30):
+        mid = (lo + hi) / 2
+        if tennis_match_prob(a, b, mid, need) < p_match:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def tennis_scores(a, b, s, need):
+    out = {}
+
+    def rec(x, y, pr):
+        if x >= need or y >= need:
+            out[f"{x}:{y}"] = out.get(f"{x}:{y}", 0) + pr
+            return
+        rec(x + 1, y, pr * s)
+        rec(x, y + 1, pr * (1 - s))
+    rec(a, b, 1.0)
+    return sorted(out.items(), key=lambda kv: -kv[1])[:3]
+
+
+class SportScanner:
+    """Хоккей и большой теннис: счёт, падение кэфа, прогнозы до начала и в перерывах. Своя база и свой чат."""
+
+    def __init__(self, sport, db, tg):
+        self.sport, self.db, self.tg = sport, db, tg
+        self.icon = "🏒" if sport == "hockey" else "🎾"
+        self.root = "хоккей" if sport == "hockey" else "теннис"
+        self.last, self.hist, self.cool, self.fc_sent, self.brk = {}, {}, {}, set(), {}
+
+    def segments(self, line):
+        roots = {i for i, x in line.sports.items() if str(x.get("name", "")).strip().lower() == self.root}
+        return {i: str(x.get("name", "")) for i, x in line.sports.items() if x.get("parentId") in roots
+                and not any(w in str(x.get("name", "")).lower() for w in SKIP_WORDS)}
+
+    def parse(self, e, misc, line, live, league):
+        fs = line.factors.get(e["id"], {})
+        odd = lambda f: (fs.get(f) or {}).get("v")
+        tline = tover = tunder = None
+        best = 99
+        for fo, fu in TOTAL_PAIRS:
+            o, u = fs.get(fo), fs.get(fu)
+            if o and u and o.get("v") and u.get("v") and o.get("pt") is not None and abs(o["v"] - 1.9) < best:
+                best, tline, tover, tunder = abs(o["v"] - 1.9), str(o["pt"]), o["v"], u["v"]
+        comment = str(misc.get("comment", ""))
+        inside = re.findall(r"\(([^)]*)\)", comment)
+        parts = [(int(a), int(b)) for a, b in SET_RE.findall(inside[0])] if inside else []
+        m = {"id": e["id"], "t1": e.get("team1") or "?", "t2": e.get("team2") or "?", "league": league,
+             "s1": int(misc.get("score1") or 0), "s2": int(misc.get("score2") or 0), "parts": parts,
+             "p1": odd(F_P1), "x": odd(F_X), "p2": odd(F_P2), "tline": tline, "tover": tover, "tunder": tunder,
+             "c1": None, "c2": None, "rc": "", "blocked": False, "start": e.get("startTime"), "live": live,
+             "stopped": misc.get("timerDirection") == 0, "fin": bool(misc.get("fin")) or "итог" in comment.lower()}
+        m["minute"] = (hockey_minute(misc, parts) if live else 0) if self.sport == "hockey" else None
+        return m
+
+    def send(self, m, kind, text, key, hot=False):
+        if time.time() - self.cool.get(key, 0) < COOLDOWN:
+            return
+        self.cool[key] = time.time()
+        when = f" {m['minute']}'" if m.get("minute") is not None and m["live"] else ""
+        head = f"{m['t1']} {m['s1']}:{m['s2']} {m['t2']}"
+        if self.sport == "tennis" and m["parts"]:
+            head += "  (" + " ".join(f"{a}-{b}" for a, b in m["parts"]) + ")"
+        emit(f"{C['c']}{C['B']}[{self.icon} {kind}]{when}{C['x']} {head}\n      {text.splitlines()[0]}")
+        r2 = lambda v: round(v, 2) if v else "-"
+        odds = f"\nП1 {r2(m['p1'])}" + (f" · X {r2(m['x'])}" if m["x"] else "") + f" · П2 {r2(m['p2'])}" \
+            + (f" · ТБ{m['tline']} {m['tover']} / ТМ {m['tunder']}" if m["tline"] else "")
+        self.tg.send(f"{'🔥 ВАЖНО · ' if hot else ''}{self.icon} {kind}{when}\n{head}\n{m['league']}\n{text}{odds}",
+                     route=self.sport)
+        self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
+                        (time.time(), m["id"], kind, "", m.get("minute"), m["s1"], m["s2"], text[:500]))
+
+    # --- прогнозы ---
+    def forecast(self, m):
+        if self.sport == "hockey":
+            if not (m["p1"] and m["p2"]):
+                return None
+            m["pr"] = fb_probs(m, full=60)
+            return fb_forecast_text(m, "", full=60).replace("Исход:", "Исход (осн. время):")
+        if not (m["p1"] and m["p2"]):
+            return None
+        P = (1 / m["p1"]) / (1 / m["p1"] + 1 / m["p2"])
+        lg = m["league"].lower()
+        need = 3 if ("шлем" in lg or "slam" in lg) and "жен" not in lg and "wta" not in lg else 2
+        a, b = m["s1"], m["s2"]
+        sp = tennis_set_p(a, b, P, need)
+        top = " · ".join(f"{k} {pct(v)}" for k, v in tennis_scores(a, b, sp, need))
+        cur = ""
+        if m["live"] and m["parts"] and not m["fin"]:
+            g1, g2 = m["parts"][-1]
+            cur = f"\nСейчас в сете {g1}:{g2}"
+        return (f"Матч: {m['t1']} {pct(P)} · {m['t2']} {pct(1 - P)}{cur}\n"
+                f"Каждый следующий сет: {m['t1']} {pct(sp)} · {m['t2']} {pct(1 - sp)}\n"
+                f"Вероятный счёт по сетам: {top}\n(до {need} выигранных сетов; расчёт по кэфам Фонбета)")
+
+    def fc(self, m, stage, title):
+        if (m["id"], stage) in self.fc_sent or FORECASTS == "off" or FORECASTS == "hot":
+            return
+        text = self.forecast(m)
+        if not text:
+            return
+        self.fc_sent.add((m["id"], stage))
+        self.send(m, "ПРОГНОЗ", f"{title}\n{text}", (m["id"], "fc", stage))
+
+    def process(self, line):
+        segs = self.segments(line)
+        if not segs:
+            return
+        now, seen = time.time(), set()
+        for e in line.events.values():
+            if e.get("parentId") or e.get("sportId") not in segs:
+                continue
+            if CYBER_NICK.search(str(e.get("team1", ""))) or CYBER_NICK.search(str(e.get("team2", ""))):
+                continue
+            live = str(e.get("place", "live")).lower() == "live"
+            st = e.get("startTime") or 0
+            if not live:
+                if 0 < st - now < FB_PRE_SEND:
+                    m = self.parse(e, line.miscs.get(e["id"]) or {}, line, False, segs[e["sportId"]])
+                    self.fc(m, "pre", f"До начала (старт {datetime.fromtimestamp(st):%H:%M})")
+                continue
+            misc = line.miscs.get(e["id"])
+            if not misc:
+                continue
+            m = self.parse(e, misc, line, True, segs[e["sportId"]])
+            mid, prev = m["id"], self.last.get(m["id"])
+            seen.add(mid)
+            self.last[mid] = m
+            self.db.execute("""INSERT INTO matches VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET last_ts=excluded.last_ts, minute=excluded.minute,
+                s1=excluded.s1, s2=excluded.s2""", (mid, m["t1"], m["t2"], m["league"], now, now, m["minute"],
+                                                      m["s1"], m["s2"], None, None))
+            tick = (m["minute"], m["s1"], m["s2"], m["p1"], m["x"], m["p2"], m["tline"], m["tover"], m["tunder"])
+            if not prev or tick != prev.get("tick"):
+                self.db.execute("INSERT INTO ticks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (now, mid, m["minute"], m["s1"], m["s2"], None, None) + tick[3:])
+            m["tick"] = tick
+            h = self.hist.setdefault(mid, deque())
+            if prev and (m["s1"], m["s2"]) != (prev["s1"], prev["s2"]):
+                if self.sport == "hockey":
+                    who = m["t1"] if m["s1"] > prev["s1"] else m["t2"]
+                    self.send(m, "ГОЛ", f"Забил: {who}", (mid, "goal", m["s1"], m["s2"]))
+                else:
+                    who = m["t1"] if m["s1"] > prev["s1"] else m["t2"]
+                    self.send(m, "СЕТ", f"Сет взял {who}", (mid, "set", m["s1"], m["s2"]))
+                    if not m["fin"]:
+                        self.fc(m, f"set{m['s1'] + m['s2'] + 1}", f"Начинается {m['s1'] + m['s2'] + 1}-й сет")
+                h.clear()
+            if not h or now - h[-1][0] >= 10:
+                h.append((now, m))
+            while h and now - h[0][0] > 600:
+                h.popleft()
+            # КЭФ: падение кэфа на победу без изменения счёта
+            ts_old, old = next(((t, x) for t, x in h if now - t <= ODDS_WINDOW), (None, None))
+            if old and now - ts_old >= ODDS_WINDOW * 0.6:
+                for side, f, name in (("home", "p1", m["t1"]), ("away", "p2", m["t2"])):
+                    a, b = old[f], m[f]
+                    lim = ODDS_DROP if self.sport == "hockey" else 15
+                    if a and b and ODDS_RANGE[0] <= b <= ODDS_RANGE[1] and (a - b) / a * 100 >= lim:
+                        why = "давление" if self.sport == "hockey" else "скорее всего брейк или перелом в сете"
+                        self.send(m, "КЭФ", f"Кэф на {name}: {a:.2f} → {b:.2f} (−{(a - b) / a * 100:.0f}%) "
+                                  f"за {round((now - ts_old) / 60)} мин без смены счёта — {why}", (mid, "odds", side))
+            # хоккей: прогноз в перерывах и на 10/30/50-й минуте
+            if self.sport == "hockey" and m["minute"] is not None:
+                if m["stopped"] and m["minute"] >= 19:
+                    self.brk.setdefault(mid, now)
+                    if now - self.brk[mid] >= 60:
+                        per = 1 if m["minute"] < 30 else 2
+                        if per == 1 or m["minute"] < 50:
+                            self.fc(m, f"br{per}", f"Перерыв после {per}-го периода — что дальше")
+                else:
+                    self.brk.pop(mid, None)
+                for stage in (10, 30, 50):
+                    if stage <= m["minute"] < stage + 2 and not m["stopped"]:
+                        self.fc(m, stage, f"{m['minute']}' — что дальше")
+        for mid in [k for k in self.last if k not in seen]:
+            self.last.pop(mid, None)
+            self.hist.pop(mid, None)
+        self.db.commit()
+
+
+def sport_view(sc, limit=12):
+    ms = [m for m in list(sc.last.values()) if not m.get("fin")]
+    out = []
+    for m in ms[:limit]:
+        extra = f"{m['minute']}' " if m.get("minute") is not None else ""
+        parts = " (" + " ".join(f"{a}-{b}" for a, b in m["parts"]) + ")" if sc.sport == "tennis" and m["parts"] else ""
+        P = (1 / m["p1"]) / (1 / m["p1"] + 1 / m["p2"]) if m["p1"] and m["p2"] else None
+        out.append(f"{extra}{short(m['t1'])} {m['s1']}:{m['s2']} {short(m['t2'])}{parts}"
+                   + (f" · П1 {pct(P)}" if P is not None else ""))
+    return out, len(ms)
 
 
 # ---------------------- сигналы ----------------------
@@ -1804,7 +2092,8 @@ class Scanner:
         pl = fb_prob_line(m)
         pl = "\n" + pl if pl and kind != "ГОЛ" else ""
         hot = "🔥 ВАЖНО · " if kind in HOT else ""
-        self.tg.send(f"{hot}{EMOJI.get(kind, '')} {kind} · {m['minute']}'\n{head}{corners}\n{m['league']}\n{text}{st}{pl}{odds}")
+        self.tg.send(f"{hot}{EMOJI.get(kind, '')} {kind} · {m['minute']}'\n{head}{corners}\n{m['league']}\n{text}{st}{pl}{odds}",
+                     route="fb")
         self.db.execute("INSERT INTO signals VALUES(?,?,?,?,?,?,?,?)",
                         (time.time(), m["id"], kind, side, m["minute"], m["s1"], m["s2"], text))
 
@@ -1821,7 +2110,7 @@ class Scanner:
         emit(f"{C['c']}{C['B']}[⚽ ПРОГНОЗ] {title}{C['x']} {head}")
         self.tg.send(f"{'🔥 ВАЖНО · ' if hot else ''}🔮 ⚽ ПРОГНОЗ · {title}\n{head}\n{m['league']}\n{text}"
                      f"\nП1 {m['p1'] or '-'} · X {m['x'] or '-'} · П2 {m['p2'] or '-'}"
-                     + (f" · ТБ{m['tline']} {m['tover']} / ТМ {m['tunder']}" if m["tline"] else ""))
+                     + (f" · ТБ{m['tline']} {m['tover']} / ТМ {m['tunder']}" if m["tline"] else ""), route="fb")
 
     def pre(self, upcoming):
         """Футбол ДО начала: за 15 мин до старта — исход, голы, первый гол, тотал, счёт."""
@@ -2093,7 +2382,7 @@ class Scanner:
             self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
                             (f1, f2, "WIN" if win else "LOSE", round(pnl, 2), rowid))
             self.tg.send(f"{'✅' if win else '❌'} {m['t1']} {f1}:{f2} {m['t2']}\n"
-                         f"{sel}{(' ' + line) if line else ''} @ {odd}: {pnl:+.0f}")
+                         f"{sel}{(' ' + line) if line else ''} @ {odd}: {pnl:+.0f}", route="fb")
         self.open_bets.pop(m["id"], None)
 
 
@@ -2146,11 +2435,13 @@ def render_board(sc, tt, feed):
     lines.append(f"{C['g']}{C['B']}⚽ Футбол: {nfb} live — вероятности{C['x']}")
     lines += fb or ["   нет live-матчей"]
     if tt:
-        tl, ntt = tt_view(tt, 8)
+        tl, ntt = tt_view(tt, 6)
         nup = sum(1 for t in list(tt.last.values()) if not t.get("started") and t.get("fc"))
         lines.append(f"{C['m']}{C['B']}🏓 Настольный теннис: {ntt} live, скоро начнутся: {nup} "
                      f"(боту: «прогноз»){C['x']}")
         lines += tl or ["   нет live-матчей"]
+    if OTHERS:
+        lines.append("  ".join(f"{o.icon} live: {len(o.last)}" for o in OTHERS))
     lines.append(f"{C['y']}{C['B']}Последние сигналы:{C['x']}")
     lines += list(LOG) or ["   пока нет"]
     return "\033[H\033[2J" + "\n".join(lines)
@@ -2162,8 +2453,16 @@ def bot_answer(text, sc, tt):
         return ("Напишите:\n• тт — настольный теннис: шансы взять сет и матч\n"
                 "• прогноз — теннис ДО начала: шанс на матч, сеты, вероятный счёт\n"
                 "• футбол — кто забьёт следующий гол, шанс гола за 10 мин\n"
+                "• хоккей · теннис — live с шансами\n"
+                "Чаты: добавьте бота в группу и напишите там /football, /tt, /hockey, /tennis или /hot (важное).\n"
+                "/where — куда что приходит, /reset — отвязать чат\n"
                 "• имя игрока или команды — подробно по матчу")
-    if q in ("тт", "tt", "теннис", "настольный теннис"):
+    for o in OTHERS:
+        if (o.sport == "hockey" and q in ("хоккей", "hockey")) or \
+                (o.sport == "tennis" and q in ("теннис", "большой теннис", "tennis")):
+            out, n = sport_view(o, 15)
+            return f"{o.icon} Live: {n}\n" + ("\n".join(out) or "нет матчей")
+    if q in ("тт", "tt", "настольный", "настольный теннис"):
         out, n = tt_view(tt, 15) if tt else ([], 0)
         return f"🏓 Live: {n}. Сет/матч — шансы 1-го / 2-го игрока\n" + ("\n".join(out) or "нет матчей")
     if q in ("прогноз", "прогнозы", "скоро", "pre"):
@@ -2201,12 +2500,14 @@ def bot_answer(text, sc, tt):
 
 
 def run():
-    cfg, db = load_cfg(), db_open()
+    cfg, db = load_cfg(), db_open("football")
     tg = Telegram(cfg)
     TG_REF[:] = [tg]
     hl = Highlightly(cfg) if cfg.get("hl_key") else None
     feed, line, sc = Feed(), Line(), Scanner(db, tg, hl)
-    tt = TTScanner(db, tg) if TT_ON else None
+    tt = TTScanner(db_open("tt"), tg) if TT_ON else None
+    others = [SportScanner(k, db_open(k), tg) for k, on in SPORTS_ON.items() if on]
+    OTHERS[:] = others
     if hl:
         print(f"Highlightly подключён, осталось запросов сегодня: {hl.left()}")
     print(f"{C['B']}Сканер Фонбета запущен. Обновление {'без перерыва' if INTERVAL == 0 else f'каждые {INTERVAL} с'}. Ctrl+C — выход.{C['x']}")
@@ -2229,6 +2530,11 @@ def run():
                     tt.process(line)
                 except Exception as e:
                     LOG.append(f"{datetime.now():%H:%M} ⚠️ теннис: {e!r}"[:90])
+            for o in others:
+                try:
+                    o.process(line)
+                except Exception as e:
+                    LOG.append(f"{datetime.now():%H:%M} ⚠️ {o.icon}: {e!r}"[:90])
             fails = 0
             if BOARD and time.time() - last_board >= BOARD_EVERY:
                 last_board = time.time()
@@ -2317,6 +2623,17 @@ def report_bets(db):
     print("О ROI можно судить от ~300 ставок; на 30–50 ставках это в основном везение.")
 
 
+def other_reports():
+    print(f"\n{C['B']}🏓 Настольный теннис (fonbet_tt.db){C['x']}")
+    report_bets(db_open("tt"))
+    for k, icon in (("hockey", "🏒 Хоккей"), ("tennis", "🎾 Большой теннис")):
+        db = db_open(k)
+        rows = db.execute("SELECT kind, COUNT(*) FROM signals GROUP BY kind").fetchall()
+        n = db.execute("SELECT COUNT(*) FROM matches").fetchone()[0]
+        print(f"\n{C['B']}{icon} (fonbet_{k}.db){C['x']}: матчей {n}, сигналы: "
+              + (", ".join(f"{a} {b}" for a, b in rows) or "пока нет"))
+
+
 def goal_report(db):
     rows = db.execute("SELECT g10, rate, corners, odrop, minute, rc, goal10 FROM fb_obs WHERE goal10 IS NOT NULL").fetchall()
     print(f"\n⚽ Прогноз гола за 10 мин — проверено случаев: {len(rows)}")
@@ -2342,7 +2659,7 @@ def goal_report(db):
 
 
 def report():
-    db = db_open()
+    db = db_open("football")
     now = time.time()
     rows = db.execute("""SELECT s.kind, s.side, s.s1, s.s2, m.s1, m.s2 FROM signals s
                          JOIN matches m ON m.id = s.id
@@ -2363,6 +2680,7 @@ def report():
         print("Пока нет завершённых матчей с сигналами.")
         goal_report(db)
         report_bets(db)
+        other_reports()
         return
     print("Сигнал       зашло / всего")
     for k, (w, n) in sorted(res.items()):
@@ -2373,6 +2691,7 @@ def report():
     print(f"В базе записей: {n}")
     goal_report(db)
     report_bets(db)
+    other_reports()
 
 
 def setup():
@@ -2540,7 +2859,7 @@ def tg_check():
 
 
 def sets_report():
-    db = db_open()
+    db = db_open("tt")
     h = SetHistory(db)
     print(f"Матчей настольного тенниса в базе: {h.n}")
     if not h.n and not h.cb_glob:
