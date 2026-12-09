@@ -74,6 +74,7 @@ TT_RUN = 5               # СЕРИЯ: столько очков подряд
 SPORTS_ON = {"hockey": True, "tennis": True}   # хоккей и большой теннис (бета)
 ROUTE_NAMES = {"fb": "⚽ футбол", "tt": "🏓 настольный теннис", "hockey": "🏒 хоккей", "tennis": "🎾 большой теннис",
                "hot": "🔥 только важное (копия)"}
+SPORT_ROUTES = ("fb", "tt", "hockey", "tennis")   # у каждого может быть свой бот
 ROUTE_CMDS = {"/football": "fb", "/tt": "tt", "/hockey": "hockey", "/tennis": "tennis", "/hot": "hot"}
 TT_TG_KINDS = None        # None = в Telegram всё; можно ограничить, напр. {"VALUE", "ПРОГНОЗ"}
 HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
@@ -386,15 +387,18 @@ def db_open(name="football"):
 
 # ---------------------- Telegram ----------------------
 class Telegram:
-    def __init__(self, cfg):
-        self.cfg, self.q, self.ok = cfg, queue.Queue(), bool(TG_TOKEN)
-        self.sent, self.err, self.polling, self.wait = 0, "" if TG_TOKEN else "токен не задан (setup)", False, []
+    def __init__(self, cfg, token=None, routes=None, main=True, name="основной"):
+        self.token = TG_TOKEN if token is None else token
+        self.routes = set(routes) if routes is not None else set(ROUTE_NAMES) | {"hot"}
+        self.main, self.name = main, name
+        self.cfg, self.q, self.ok = cfg, queue.Queue(), bool(self.token)
+        self.sent, self.err, self.polling, self.wait = 0, "" if self.token else "токен не задан (setup)", False, []
         if self.ok:
             threading.Thread(target=self.worker, daemon=True).start()
 
     def api(self, method, **params):
         data = urllib.parse.urlencode(params).encode()
-        url = f"https://api.telegram.org/bot{TG_TOKEN}/{method}"
+        url = f"https://api.telegram.org/bot{self.token}/{method}"
         with urllib.request.urlopen(url, data=data, timeout=20) as r:
             return json.loads(r.read().decode())
 
@@ -440,6 +444,10 @@ class Telegram:
         chats = self.cfg.setdefault("chats", {})
         if cmd in ROUTE_CMDS:
             r = ROUTE_CMDS[cmd]
+            if r not in self.routes:
+                return (f"⚠️ {ROUTE_NAMES[r]} отправляет другой бот. Добавьте в эту группу его "
+                        f"и отправьте {cmd} ему. Этот бот отвечает за: "
+                        + ", ".join(ROUTE_NAMES[x] for x in ROUTE_NAMES if x in self.routes))
             chats[r] = cid
             save_cfg(self.cfg)
             return f"✅ Теперь сюда: {ROUTE_NAMES[r]}"
@@ -474,7 +482,7 @@ class Telegram:
                 if offset:
                     params["offset"] = offset
                 data = urllib.parse.urlencode(params).encode()
-                url = f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates"
+                url = f"https://api.telegram.org/bot{self.token}/getUpdates"
                 with urllib.request.urlopen(url, data=data, timeout=40) as r:
                     res = json.loads(r.read().decode()).get("result") or []
                 for u in res:
@@ -524,11 +532,8 @@ class Telegram:
                     self.wait = (self.wait + [(text, route, chat)])[-20:]   # отправим, когда узнаем чат
                     continue
                 sends.append((tgt, text))
-                hot = (self.cfg.get("chats") or {}).get("hot")
-                if hot and hot != tgt and text.startswith("🔥"):
-                    sends.append((hot, text))
             if self.wait and not own and not self.err.startswith("нет связи"):
-                self.err = "напишите боту любое сообщение"
+                self.err = "напишите боту любое сообщение" if self.main else "нажмите Start в этом боте"
             for cid, msg in sends:
                 for attempt in range(3):
                     try:
@@ -550,8 +555,11 @@ class Telegram:
                             if "chat not found" in desc or e.code == 403:
                                 chats = self.cfg.get("chats") or {}
                                 if cid == self.cfg.get("chat_id"):
-                                    self.cfg.pop("chat_id", None)
-                                for r in [r for r, c in chats.items() if c == cid]:
+                                    if self.main:
+                                        self.cfg.pop("chat_id", None)
+                                    else:          # личный чат общий для всех ботов — не трогаем
+                                        self.err = f"{self.name}: нажмите Start в этом боте"
+                                for r in [r for r, c in chats.items() if c == cid and r in self.routes]:
                                     chats.pop(r)          # бота убрали из группы — шлём в личный чат
                                 save_cfg(self.cfg)
                             break
@@ -561,6 +569,70 @@ class Telegram:
                 if self.err:
                     LOG.append(f"{datetime.now():%H:%M} ⚠️ Telegram: {self.err[:70]}")
                 time.sleep(1.1)
+
+
+class TGRouter:
+    """Несколько ботов: cfg["bots"] = {"fb": токен, "tt": токен, ...}. Без своего бота — основной."""
+    ICON = {"fb": "⚽", "tt": "🏓", "hockey": "🏒", "tennis": "🎾"}
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        own = {r: t for r, t in (cfg.get("bots") or {}).items() if t and t != TG_TOKEN and r in SPORT_ROUTES}
+        self.main = Telegram(cfg, TG_TOKEN, routes=(set(ROUTE_NAMES) - set(own)) | {"hot"})
+        self.bots, by_tok = [self.main], {}
+        for r, t in own.items():
+            by_tok.setdefault(t, []).append(r)
+        self.by_route = {}
+        for t, rs in by_tok.items():
+            b = Telegram(cfg, t, routes=rs, main=False, name=" ".join(self.ICON[r] for r in rs))
+            self.bots.append(b)
+            for r in rs:
+                self.by_route[r] = b
+        self.ok = any(b.ok for b in self.bots)
+
+    @property
+    def sent(self):
+        return sum(b.sent for b in self.bots)
+
+    @property
+    def err(self):
+        return next((b.err for b in self.bots if b.ok and b.err), "")
+
+    def bot(self, route):
+        return self.by_route.get(route, self.main)
+
+    def send(self, text, route=None, chat=None):
+        b = self.bot(route)
+        b.send(text, route, chat)
+        chats = self.cfg.get("chats") or {}
+        hot = chats.get("hot")
+        tgt = chat or chats.get(route) or self.cfg.get("chat_id")
+        if hot and hot != tgt and text.startswith("🔥") and self.main.ok:
+            self.main.send(text, "hot", hot)
+
+    def chat_id(self):
+        return self.main.chat_id() if self.main.ok else next((b.chat_id() for b in self.bots if b.ok), None)
+
+    def api(self, method, **params):
+        return (self.main if self.main.ok else next(b for b in self.bots if b.ok)).api(method, **params)
+
+    def status(self):
+        if len(self.bots) == 1:
+            return self.main.status()
+        parts = []
+        for b in self.bots:
+            nm = "осн" if b.main else b.name
+            if not b.ok:
+                parts.append(f"{C['y']}{nm} выкл{C['x']}")
+            elif b.err:
+                parts.append(f"{C['r']}{nm} ✗ {b.err[:30]}{C['x']}")
+            else:
+                parts.append(f"{C['g']}{nm} ✓{b.sent}{C['x']}")
+        return "TG: " + " · ".join(parts)
+
+    def listen(self, handler):
+        for b in self.bots:
+            b.listen(handler)
 
 
 # ---------------------- Highlightly ----------------------
@@ -2501,7 +2573,7 @@ def bot_answer(text, sc, tt):
 
 def run():
     cfg, db = load_cfg(), db_open("football")
-    tg = Telegram(cfg)
+    tg = TGRouter(cfg)
     TG_REF[:] = [tg]
     hl = Highlightly(cfg) if cfg.get("hl_key") else None
     feed, line, sc = Feed(), Line(), Scanner(db, tg, hl)
@@ -2588,7 +2660,7 @@ def test():
     if not TG_TOKEN:
         print("   TG_TOKEN не задан — пропускаю (сигналы будут только на экране).")
     else:
-        tg = Telegram(load_cfg())
+        tg = Telegram(load_cfg())   # основной бот; все боты проверяет команда tg
         cid = tg.chat_id()
         if not cid:
             print(f"{C['y']}   Напишите своему боту любое сообщение и повторите test.{C['x']}")
@@ -2704,6 +2776,21 @@ def setup():
             cfg.pop("chat_id", None)
         else:
             print(f"{C['y']}Это не похоже на токен бота (вид 123456:ABC...). Не сохраняю.{C['x']}")
+    bots = cfg.setdefault("bots", {})
+    print("\nОтдельный бот для каждого вида спорта (Enter — оставить как есть; «-» — убрать, слать основным):")
+    for r in SPORT_ROUTES:
+        t = input(f"  Бот для «{ROUTE_NAMES[r]}»{' (задан)' if bots.get(r) else ''}: ").strip()
+        if t == "-":
+            bots.pop(r, None)
+            (cfg.get("chats") or {}).pop(r, None)
+        elif t:
+            if ":" in t:
+                if bots.get(r) != t:
+                    (cfg.get("chats") or {}).pop(r, None)   # группу привяжете заново командой новому боту
+                bots[r] = t
+            else:
+                print(f"{C['y']}  Не похоже на токен — пропускаю.{C['x']}")
+    print()
     k = input(f"Ключ Highlightly{' (уже задан)' if cfg.get('hl_key') else ''}: ").strip()
     if k:
         cfg["hl_key"] = k
@@ -2822,40 +2909,61 @@ def hl_probe2():
 
 def tg_check():
     cfg = load_cfg()
-    print(f"Токен: {'есть' if TG_TOKEN else 'НЕТ — выполните setup'}; чат: {cfg.get('chat_id') or 'ещё не известен'}")
-    if not TG_TOKEN:
-        return
-    tg = Telegram.__new__(Telegram)
-    tg.cfg = cfg
-    for step, call in (("getMe", lambda: tg.api("getMe")),
-                       ("getUpdates", lambda: tg.api("getUpdates", offset=-1))):
+    print(f"Чат (ваш личный): {cfg.get('chat_id') or 'ещё не известен'}")
+    bots = [("основной", TG_TOKEN, None)]
+    for r, t in (cfg.get("bots") or {}).items():
+        if t and t != TG_TOKEN and r in SPORT_ROUTES:
+            bots.append((ROUTE_NAMES[r], t, r))
+    chats = cfg.get("chats") or {}
+    for nm, tok, r in bots:
+        print(f"\n== Бот: {nm}")
+        if not tok:
+            print(f"{C['r']}токен НЕ задан — выполните setup{C['x']}")
+            continue
+        tg = Telegram.__new__(Telegram)
+        tg.cfg, tg.token = cfg, tok
         try:
-            r = call()
-            info = r.get("result")
-            if step == "getMe":
-                info = "@" + str((info or {}).get("username"))
-            elif info:
-                info = f"последнее сообщение из чата {info[-1].get('message', {}).get('chat', {}).get('id')}"
-                if not cfg.get("chat_id") and info:
-                    cid = r["result"][-1].get("message", {}).get("chat", {}).get("id")
-                    if cid:
-                        cfg["chat_id"] = cid
-                        save_cfg(cfg)
-            print(f"{C['g']}{step}: ок {info}{C['x']}")
+            me = tg.api("getMe").get("result") or {}
+            print(f"{C['g']}getMe: ок @{me.get('username')}{C['x']}")
         except urllib.error.HTTPError as e:
-            print(f"{C['r']}{step}: ошибка {e.code} {e.read().decode()[:200]}{C['x']}")
+            print(f"{C['r']}getMe: ошибка {e.code} {e.read().decode()[:200]} — токен неверный?{C['x']}")
+            continue
         except Exception as e:
-            print(f"{C['r']}{step}: нет связи с Telegram ({e}){C['x']}")
-    if not cfg.get("chat_id"):
-        print(f"{C['y']}Напишите своему боту любое сообщение и повторите: python3 fonbet_scanner.py tg{C['x']}")
-        return
-    try:
-        tg.api("sendMessage", chat_id=cfg["chat_id"], text="✅ Проверка связи со сканером")
-        print(f"{C['g']}Сообщение отправлено — проверьте Telegram.{C['x']}")
-    except urllib.error.HTTPError as e:
-        print(f"{C['r']}sendMessage: ошибка {e.code} {e.read().decode()[:200]}{C['x']}")
-    except Exception as e:
-        print(f"{C['r']}sendMessage: нет связи ({e}){C['x']}")
+            print(f"{C['r']}getMe: нет связи с Telegram ({e}){C['x']}")
+            continue
+        if not cfg.get("chat_id"):
+            try:
+                res = tg.api("getUpdates", offset=-1).get("result") or []
+                ch = (res[-1].get("message") or {}).get("chat", {}) if res else {}
+                if ch.get("type") == "private":
+                    cfg["chat_id"] = ch["id"]
+                    save_cfg(cfg)
+                    print(f"{C['g']}Нашёл ваш чат: {ch['id']}{C['x']}")
+            except Exception:
+                pass
+        if not cfg.get("chat_id"):
+            print(f"{C['y']}Напишите этому боту любое сообщение и повторите: python3 fonbet_scanner.py tg{C['x']}")
+            continue
+        targets = [("личный чат", cfg["chat_id"])]
+        for rr in ([r] if r else [x for x in SPORT_ROUTES if x not in (cfg.get("bots") or {})] + ["hot"]):
+            if chats.get(rr):
+                targets.append((f"группа «{ROUTE_NAMES.get(rr, '🔥 важное')}»", chats[rr]))
+        for where, cid in targets:
+            try:
+                tg.api("sendMessage", chat_id=cid, text=f"✅ Проверка связи: бот «{nm}» → {where}")
+                print(f"{C['g']}{where}: сообщение отправлено{C['x']}")
+            except urllib.error.HTTPError as e:
+                d = e.read().decode()[:200]
+                hint = " → нажмите Start в этом боте" if where == "личный чат" else " → добавьте бота в группу"
+                print(f"{C['r']}{where}: ошибка {e.code} {d}{hint if e.code in (400, 403) else ''}{C['x']}")
+            except Exception as e:
+                print(f"{C['r']}{where}: нет связи ({e}){C['x']}")
+    print("\nКуда что приходит:")
+    for rr, nm in ROUTE_NAMES.items():
+        if rr == "hot" and not chats.get(rr):
+            continue
+        own = "свой бот" if (cfg.get("bots") or {}).get(rr) else "основной бот"
+        print(f"  {nm}: {own} → {'своя группа' if chats.get(rr) else 'личный чат'}")
 
 
 def sets_report():
