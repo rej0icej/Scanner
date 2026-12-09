@@ -3125,7 +3125,8 @@ class TTScanner:
         if QUIET_SKIP and not dl:
             return              # на тотал/матч ставки не было (итоги сетов уже пришли) — молча
         lines = lines[:2] + [x for x in lines[2:] if x.startswith(("Сеты: угадано", "✅ Тотал", "❌ Тотал"))]
-        lines += ["Ставки по этому матчу:"] + dl
+        if dl:
+            lines += ["Ставки по этому матчу:"] + dl
         self.tg.send("\n".join(lines), route="tt")
 
     def settle_match(self, t):
@@ -3266,7 +3267,9 @@ def src_stat(db, src, ok):
 
 DEC_TAKE = {2: 0.68, 3: 0.57}     # 🟢 БРАТЬ: шанс выбора от 68% (2 исхода) / 57% (3 исхода)
 DEC_CARE = {2: 0.61, 3: 0.50}     # 🟡 ОСТОРОЖНО: от 61% / 50%; ниже — ⚪ ПРОПУСК (раньше 57% — слишком часто мимо)
-DEC_ICON = {"БРАТЬ": "🟢 БРАТЬ", "ОСТОРОЖНО": "🟡 ОСТОРОЖНО", "ПРОПУСК": "⚪ ПРОПУСК"}
+DEC_ICON = {"БРАТЬ": "🟢 БРАТЬ", "ОСТОРОЖНО": "🟡 50/50", "ПРОПУСК": "⚫ РИСК"}
+# 🟢 — кэф выгодный и рынок уже доказал плюс; 🟡 — кэф выгодный, но плюс ещё не доказан (50/50);
+# ⚫ — повышенный риск: шанс мал, кэф ниже нормы или не выгоден, договорная лига, рынок в минусе
 
 
 DEC_EV_TAKE = 3.0        # 🟢 БРАТЬ — только если кэф даёт хотя бы +3% к справедливому
@@ -3715,9 +3718,9 @@ def streak_state(db):
 PICK_BUF = []            # прогнозы, присланные боту для сравнения: (время, разбор)
 PICK_TTL = 300           # сравниваются все, что пришли за последние 5 минут
 _DEC_RE = re.compile(r"^(🟢 БРАТЬ|🟡 ОСТОРОЖНО): (.+?)(?: @ ([\d.]+))? \((\d+)%[^)]*\)")
-_SKIP_RE = re.compile(r"^⚪ ПРОПУСК — .*?\(лучшее: (.+?) (\d+)%(?: @ ([\d.]+))?\)")
+_SKIP_RE = re.compile(r"^(?:⚪ ПРОПУСК|⚫ РИСК) — .*?\(лучшее: (.+?) (\d+)%(?: @ ([\d.]+))?\)")
 _SPORT_ICON = {"🏓": "tt", "⚽": "fb", "🏒": "hockey", "🎾": "tennis"}
-_SHORT_RE = re.compile(r"^(?:💰 |🐶 андердог · |↔️ против рынка · )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))?(?: · брать от [\d.]+(?: до [\d.]+)?)? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|⚪ ПРОПУСК)")
+_SHORT_RE = re.compile(r"^(?:💰 |🐶 андердог · |↔️ против рынка · )?(\d+-й сет|Тотал [^:]+): (.*?)(\d+)%(?: @ ([\d.]+))?(?: \(EV [^)]*\))?(?: · брать от [\d.]+(?: до [\d.]+)?)? → (🟢 БРАТЬ|🟡 ОСТОРОЖНО|🟡 50/50|⚪ ПРОПУСК|⚫ РИСК)")
 
 
 def pick_parse(text):
@@ -3730,7 +3733,7 @@ def pick_parse(text):
             head = ln
         m = _SHORT_RE.match(ln)
         if m and head:
-            lvl = {"🟢": "БРАТЬ", "🟡": "ОСТОРОЖНО", "⚪": "ПРОПУСК"}[m.group(5)[:1]]
+            lvl = {"🟢": "БРАТЬ", "🟡": "ОСТОРОЖНО", "⚪": "ПРОПУСК", "⚫": "ПРОПУСК"}[m.group(5)[:1]]
             label = (m.group(1) + (" — " + m.group(2).strip() if m.group(2).strip() else "")).strip()
             if ln.startswith("🐶") or ln.startswith("↔️"):
                 label = "🐶 " + label
@@ -3808,7 +3811,7 @@ def pick_best(text, dbs):
     elif care:
         out.append(f"Итог: 🟢 нет. Если брать — только №{rank.index(care[0]) + 1}, малой суммой.")
     else:
-        out.append("Итог: всё ⚪ ПРОПУСК — ставить нечего.")
+        out.append("Итог: всё ⚫ РИСК — ставить нечего.")
     out.append("Кэфы в live меняются за секунды — сверьте с Фонбетом перед ставкой. «сброс» — начать сравнение заново.")
     return "\n".join(out)
 
@@ -3973,13 +3976,18 @@ def decide(cands, risky=False, db=None):
         d["alt"] = _dec_one(cands, risky, other)
         if db is not None and d["lvl"] != "ПРОПУСК" and not DEC_CLASSIC:
             st = mkt_muted(db, d["label"])
-            if st:
-                d["lvl"], d["why"] = "ПРОПУСК", (f"рынок «{mkt_type(d['label'])}» ещё не доказал плюс: {st[0]} ст., "
+            if st and st[0] >= MKT_MIN and st[2] <= MKT_ROI:
+                d["lvl"], d["why"] = "ПРОПУСК", (f"рынок «{mkt_type(d['label'])}» в минусе: {st[0]} ст., "
                                                   f"ROI {st[2]:+.0%}")
+            elif st:
+                d["lvl"], d["why"] = "ОСТОРОЖНО", (f"кэф выгодный, но рынок «{mkt_type(d['label'])}» ещё не доказал плюс "
+                                                    f"({st[0]} ст., ROI {st[2]:+.0%}) — 50/50")
+            elif not d.get("risky"):
+                d["lvl"], d["why"] = "БРАТЬ", (f"кэф выгодный и рынок «{mkt_type(d['label'])}» в плюсе на дистанции")
     return d
 
 
-QUIET_SKIP = True      # ⚪ ПРОПУСК не шлём в Telegram: считаем и учимся молча
+QUIET_SKIP = False     # ⚪ ПРОПУСК не шлём в Telegram: считаем и учимся молча
 
 
 def is_quiet(dec):
@@ -4009,7 +4017,7 @@ def dec_head(d):
         return (f"{DEC_ICON[d['lvl']]} · 🐶 АНДЕРДОГ — ставка на {name}{odd} ({what}, {pct(d['p'])}{ev})"
                 + (f" · {d['why']}" if d.get("why") else ""))
     if d["lvl"] == "ПРОПУСК":
-        return (f"⚪ ПРОПУСК — {d.get('why') or 'явного перевеса нет'} (лучшее: {d['label']} {pct(d['p'])}{odd})")
+        return (f"⚫ РИСК — {d.get('why') or 'явного перевеса нет'} (лучшее: {d['label']} {pct(d['p'])}{odd})")
     return f"{DEC_ICON[d['lvl']]}: {d['label']}{odd} ({pct(d['p'])}{ev})" + (f" · {d['why']}" if d.get("why") else "")
 
 
