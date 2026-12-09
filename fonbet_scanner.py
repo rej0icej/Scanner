@@ -10,6 +10,7 @@ LIVE-сканер v6: линия Фонбета каждую секунду + с
   python3 fonbet_scanner.py          — запуск сканера
   python3 fonbet_scanner.py report   — заходы сигналов + ROI и CLV value-ставок (на бумаге)
   В Telegram «прогноз» — настольный теннис ДО начала: шансы на матч, сеты и вероятный счёт
+  python3 fonbet_scanner.py tg       — проверка Telegram (если сигналы не приходят)
   python3 fonbet_scanner.py sets     — настольный теннис: чередование, «2 через 2», камбэки по своей базе
   В Telegram боту: «тт», «футбол» или имя игрока/команды — шансы прямо сейчас
 
@@ -166,6 +167,7 @@ def discover_hosts():
 
 
 LOG = deque(maxlen=8)     # последние события для табло
+TG_REF = []               # Telegram для строки статуса на табло
 
 
 def emit(text):
@@ -328,6 +330,7 @@ def db_open():
 class Telegram:
     def __init__(self, cfg):
         self.cfg, self.q, self.ok = cfg, queue.Queue(), bool(TG_TOKEN)
+        self.sent, self.err, self.polling, self.wait = 0, "" if TG_TOKEN else "токен не задан (setup)", False, []
         if self.ok:
             threading.Thread(target=self.worker, daemon=True).start()
 
@@ -337,9 +340,18 @@ class Telegram:
         with urllib.request.urlopen(url, data=data, timeout=20) as r:
             return json.loads(r.read().decode())
 
+    def status(self):
+        if not self.ok:
+            return f"{C['y']}TG: выкл ({self.err}){C['x']}"
+        if self.err:
+            return f"{C['r']}TG: ✗ {self.err[:60]}{C['x']}"
+        return f"{C['g']}TG: ✓ {self.sent}{C['x']}"
+
     def chat_id(self):
         if self.cfg.get("chat_id"):
             return self.cfg["chat_id"]
+        if self.polling:
+            return None          # чат узнает приёмник сообщений, как только вы напишете боту
         res = self.api("getUpdates").get("result") or []
         for u in reversed(res):
             msg = u.get("message") or u.get("channel_post") or {}
@@ -359,6 +371,7 @@ class Telegram:
             threading.Thread(target=self._poll, args=(handler,), daemon=True).start()
 
     def _poll(self, handler):
+        self.polling = True
         offset = None
         try:      # старые сообщения пропускаем
             res = self.api("getUpdates", offset=-1).get("result") or []
@@ -384,6 +397,7 @@ class Telegram:
                     if not self.cfg.get("chat_id"):
                         self.cfg["chat_id"] = cid
                         save_cfg(self.cfg)
+                        self.q.put("✅ Чат найден, теперь сигналы будут приходить сюда.")
                     if cid != self.cfg["chat_id"]:
                         continue          # чужим не отвечаем
                     try:
@@ -391,24 +405,58 @@ class Telegram:
                     except Exception as e:
                         ans = f"Ошибка: {e!r}"
                     self.q.put(ans[:4000])
+            except urllib.error.HTTPError as e:
+                if e.code == 409:          # другой экземпляр сканера тоже слушает бота
+                    self.err = "409: сканер запущен дважды? Закройте лишний"
+                time.sleep(10)
             except Exception:
                 time.sleep(5)
 
     def worker(self):
-        warned = False
         while True:
-            text = self.q.get()
+            try:
+                text = self.q.get(timeout=5)
+            except queue.Empty:
+                text = None
             try:
                 cid = self.chat_id()
-                if not cid:
-                    if not warned:
-                        print(f"{C['y']}Telegram: напишите боту любое сообщение, чтобы он узнал ваш чат{C['x']}")
-                        warned = True
-                    continue
-                self.api("sendMessage", chat_id=cid, text=text, disable_web_page_preview="true")
-                time.sleep(1.1)
             except Exception as e:
-                print(f"{C['y']}Telegram: ошибка отправки ({e}){C['x']}")
+                cid, self.err = None, f"нет связи: {e}"
+            if not cid:
+                if text:
+                    self.wait = (self.wait + [text])[-20:]      # отправим, когда узнаем чат
+                if not self.err.startswith("нет связи"):
+                    self.err = "напишите боту любое сообщение"
+                continue
+            batch = self.wait + ([text] if text else [])
+            self.wait = []
+            for msg in batch:
+                for attempt in range(3):
+                    try:
+                        res = self.api("sendMessage", chat_id=cid, text=msg[:4000], disable_web_page_preview="true")
+                        if not res.get("ok"):
+                            raise RuntimeError(res.get("description"))
+                        self.sent += 1
+                        self.err = ""
+                        break
+                    except urllib.error.HTTPError as e:
+                        try:
+                            desc = json.loads(e.read().decode()).get("description", "")
+                        except Exception:
+                            desc = ""
+                        self.err = f"{e.code} {desc}"
+                        if e.code == 429:
+                            time.sleep(5)
+                        elif e.code in (400, 403):      # чат неверный/бот заблокирован — узнаем чат заново
+                            if "chat not found" in desc or e.code == 403:
+                                self.cfg.pop("chat_id", None)
+                            break
+                    except Exception as e:
+                        self.err = f"нет связи: {e}"
+                        time.sleep(3)
+                if self.err:
+                    LOG.append(f"{datetime.now():%H:%M} ⚠️ Telegram: {self.err[:70]}")
+                time.sleep(1.1)
 
 
 # ---------------------- Highlightly ----------------------
@@ -1918,7 +1966,8 @@ def tt_view(tt, limit=12, query=None):
 
 
 def render_board(sc, tt, feed):
-    lines = [f"{C['B']}{datetime.now():%H:%M:%S}  трафик {feed.data_kb / 1024:.0f} МБ  (Ctrl+C — выход){C['x']}"]
+    lines = [f"{C['B']}{datetime.now():%H:%M:%S}  трафик {feed.data_kb / 1024:.0f} МБ{C['x']}  "
+             + (TG_REF[0].status() if TG_REF else "")]
     fb, nfb = fb_view(sc, 6)
     lines.append(f"{C['g']}{C['B']}⚽ Футбол: {nfb} live — вероятности{C['x']}")
     lines += fb or ["   нет live-матчей"]
@@ -1980,6 +2029,7 @@ def bot_answer(text, sc, tt):
 def run():
     cfg, db = load_cfg(), db_open()
     tg = Telegram(cfg)
+    TG_REF[:] = [tg]
     hl = Highlightly(cfg) if cfg.get("hl_key") else None
     feed, line, sc = Feed(), Line(), Scanner(db, tg, hl)
     tt = TTScanner(db, tg) if TT_ON else None
@@ -2270,6 +2320,44 @@ def hl_probe2():
     print("Сохранено в hl_probe2.json")
 
 
+def tg_check():
+    cfg = load_cfg()
+    print(f"Токен: {'есть' if TG_TOKEN else 'НЕТ — выполните setup'}; чат: {cfg.get('chat_id') or 'ещё не известен'}")
+    if not TG_TOKEN:
+        return
+    tg = Telegram.__new__(Telegram)
+    tg.cfg = cfg
+    for step, call in (("getMe", lambda: tg.api("getMe")),
+                       ("getUpdates", lambda: tg.api("getUpdates", offset=-1))):
+        try:
+            r = call()
+            info = r.get("result")
+            if step == "getMe":
+                info = "@" + str((info or {}).get("username"))
+            elif info:
+                info = f"последнее сообщение из чата {info[-1].get('message', {}).get('chat', {}).get('id')}"
+                if not cfg.get("chat_id") and info:
+                    cid = r["result"][-1].get("message", {}).get("chat", {}).get("id")
+                    if cid:
+                        cfg["chat_id"] = cid
+                        save_cfg(cfg)
+            print(f"{C['g']}{step}: ок {info}{C['x']}")
+        except urllib.error.HTTPError as e:
+            print(f"{C['r']}{step}: ошибка {e.code} {e.read().decode()[:200]}{C['x']}")
+        except Exception as e:
+            print(f"{C['r']}{step}: нет связи с Telegram ({e}){C['x']}")
+    if not cfg.get("chat_id"):
+        print(f"{C['y']}Напишите своему боту любое сообщение и повторите: python3 fonbet_scanner.py tg{C['x']}")
+        return
+    try:
+        tg.api("sendMessage", chat_id=cfg["chat_id"], text="✅ Проверка связи со сканером")
+        print(f"{C['g']}Сообщение отправлено — проверьте Telegram.{C['x']}")
+    except urllib.error.HTTPError as e:
+        print(f"{C['r']}sendMessage: ошибка {e.code} {e.read().decode()[:200]}{C['x']}")
+    except Exception as e:
+        print(f"{C['r']}sendMessage: нет связи ({e}){C['x']}")
+
+
 def sets_report():
     db = db_open()
     h = SetHistory(db)
@@ -2341,6 +2429,6 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     apply_cfg()
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "sets": sets_report}.get(cmd, run)()
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "sets": sets_report, "tg": tg_check}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
