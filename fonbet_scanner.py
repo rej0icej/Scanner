@@ -2961,7 +2961,7 @@ class TTScanner:
                     rows.append("🪜 По игрокам (В — взял сет, П — проиграл):\n   " + "\n   ".join(plad))
                 text = (f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, идёт {t['cur_no']}-й"
                         + (" · ⚠️ договорные" if t["risky"] else "") + "\n" + "\n".join(rows))
-                sline, sgo = streak_state(self.db)
+                sline, sgo = streak_state(self.db, not TT_TOTAL_CHAT)
                 if sline:
                     text += "\n" + sline + ("\n📈 СИГНАЛ: по базе после такой серии решения заходят чаще" if sgo else "")
                 short = True
@@ -3881,13 +3881,18 @@ def odds_lines(db):
 _STREAK_CACHE = {}
 
 
-def streak_state(db):
+def streak_state(db, skip_total=False):
     """Текущая серия решений (🟢+🟡) и проверка по базе: заходит ли после такой серии чаще обычного.
     Возвращает (строку для сообщения, «проверенный сигнал» True/False)."""
-    hit = _STREAK_CACHE.get(id(db))
+    hit = _STREAK_CACHE.get((id(db), skip_total))
     if hit and time.time() - hit[0] < 30:
         return hit[1]
-    st = [x[4] for x in dec_log_rows(db, time.time() - 30 * 86400) if x[1] != "ПРОПУСК"]
+    try:
+        rows = db.execute("SELECT lvl, label, ok FROM dec_log WHERE ts >= ? ORDER BY ts",
+                          (time.time() - 30 * 86400,)).fetchall()
+    except sqlite3.Error:
+        rows = []
+    st = [ok for lvl, lb, ok in rows if lvl != "ПРОПУСК" and not (skip_total and "тотал" in (lb or "").lower())]
     res = ("", False)
     if st:
         last = st[-1]
@@ -3924,7 +3929,7 @@ def streak_state(db):
         else:
             head = f"Последние решения: {marks}"
         res = (f"{head} · {note}", proven and not last and nxt and sum(nxt) / len(nxt) > base)
-    _STREAK_CACHE[id(db)] = (time.time(), res)
+    _STREAK_CACHE[(id(db), skip_total)] = (time.time(), res)
     return res
 
 
