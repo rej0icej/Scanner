@@ -104,6 +104,7 @@ VALUE_MUTE_N, VALUE_MUTE_ROI = 40, -5   # VALUE-рынок в минусе (ROI 
                                         # но продолжает ставить «на бумаге»; вернётся, когда выйдет в плюс
 LEARN_L2 = 0.02           # осторожность обучения (тянет веса к «модель и рынок пополам»)
 HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
+TT_PRE_ALL = False       # настольный теннис до начала: False — только когда мы расходимся с рынком (⭐), True — все
 FORECASTS = "all"        # прогнозы в Telegram: "all" — все, "hot" — только с 🔥, "off" — не слать
 PRE_STAGES = (30, 20, 10, 5)   # прогноз ДО начала — за 30, 20, 10 и 5 мин (все виды спорта)
 PRE_CHANGE = 0.04        # за 20 и 10 мин — только если шанс сдвинулся на 4 п.п.+ (за 30 и 5 — всегда)
@@ -2046,7 +2047,10 @@ class TTScanner:
         stage = pre_stage(left) if start else min(PRE_STAGES)
         if not stage or not pre_gate(self.__dict__.setdefault("pre_gate", {}), t["id"], stage, fc["match"]):
             return
+        quiet = not TT_PRE_ALL and not (fc["elo"] and abs(fc["match"] - fc["mkt"]) >= TT_PRE_EDGE)
         if left > TT_PRE_SEND:      # ранние этапы — только прогноз (записываем и ставим ближе к началу)
+            if quiet:
+                return
             when = f" ~{max(0, round(left / 60))} мин"
             self.send(t, "ПРОГНОЗ", f"До начала{when}.\n" + tt_fc_line(t)
                       + "".join("\n• " + w for w in fc["why"]), (t["id"], "pre", stage, ""))
@@ -2056,6 +2060,8 @@ class TTScanner:
         self.learn.log(t, 0, "total", fc["tmean"], None, None)
         edge = fc["match"] - fc["mkt"]
         if not fc["elo"] or abs(edge) < TT_PRE_EDGE:
+            if quiet:
+                return      # обычный прогноз «по кэфам» — не шлём, только записываем для обучения
             when = f" ~{max(0, round(left / 60))} мин" if start else ""
             self.send(t, "ПРОГНОЗ", f"До начала{when}.\n" + tt_fc_line(t)
                       + "".join("\n• " + w for w in fc["why"]), (t["id"], "pre", stage, ""))
