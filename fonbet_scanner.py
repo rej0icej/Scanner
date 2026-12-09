@@ -2235,7 +2235,7 @@ class TTScanner:
         mute = False
         if kind == "VALUE":
             g = "ТТ Матч" if key[1] in ("ТТ Матч", "pre-value") else "ТТ Тотал" if key[1] == "total" else "ТТ Сет"
-            mute = self.learn.muted(g)
+            mute = self.v_muted(g)
         if (TT_TG_KINDS is None or kind in TT_TG_KINDS) and not mute and not quiet:
             hot = kind in HOT or key[-1] == "hot"
             if kind == "ПРОГНОЗ" and (FORECASTS == "off" or (FORECASTS == "hot" and not hot)):
@@ -2897,9 +2897,13 @@ class TTScanner:
             pnl = stake * (odd - 1) if win else -stake
             self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
                             (t["s1"], t["s2"], "WIN" if win else "LOSE", round(pnl, 2), rowid))
-            if not self.learn.muted("ТТ Тотал"):
+            if not self.v_muted("ТТ Тотал"):
                 self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({sel} {ln}, было {total}): {pnl:+.0f}",
                              route="tt")
+
+    def v_muted(self, g):
+        """VALUE молчит, если в минусе его группа ставок или весь тип рынка (тотал / сет / матч)."""
+        return self.learn.muted(g) or bool(mkt_muted(self.db, {"ТТ Тотал": "тотал", "ТТ Матч": "матч"}.get(g, "сет")))
 
     def _settle(self, t, market, winner1):
         rows = self.db.execute("SELECT rowid, sel, odd, stake FROM bets WHERE id=? AND market=? AND result IS NULL",
@@ -2909,7 +2913,7 @@ class TTScanner:
             pnl = stake * (odd - 1) if win else -stake
             self.db.execute("UPDATE bets SET fs1=?, fs2=?, result=?, pnl=? WHERE rowid=?",
                             (t["s1"], t["s2"], "WIN" if win else "LOSE", round(pnl, 2), rowid))
-            if not self.learn.muted("ТТ Сет" if market.startswith("ТТ Сет") else market):
+            if not self.v_muted("ТТ Сет" if market.startswith("ТТ Сет") else market):
                 was = "🟡 ОСТОРОЖНО" if t.get("risky") else "🟢 БРАТЬ"
                 self.tg.send(f"{'✅' if win else '❌'} 🏓 {t['t1']} – {t['t2']} ({market}): {pnl:+.0f}\n"
                              f"Решение было: {was} → {'✅ зашло' if win else '❌ не зашло'}", route="tt")
