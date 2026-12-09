@@ -107,6 +107,7 @@ HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ 
 FB_GOALS_ONLY = True     # футбол: в Telegram только «БУДЕТ ГОЛ» (и итог ✅/❌), остальное — только в базу
 FB_GOAL_BREW_MIN = 0.30  # в этом режиме сигнал по кэфам — только если шанс гола за 10 мин уже >= 30%
 FB_GOAL_COOL = 900       # «БУДЕТ ГОЛ» по одному матчу не чаще раза в 15 мин
+TT_PRE_OFF = True        # настольный теннис: ничего ДО начала матча в Telegram (прогнозы только пишутся для обучения)
 TT_PRE_ALL = False       # настольный теннис до начала: False — только когда мы расходимся с рынком (⭐), True — все
 FORECASTS = "all"        # прогнозы в Telegram: "all" — все, "hot" — только с 🔥, "off" — не слать
 PRE_STAGES = (30, 20, 10, 5)   # прогноз ДО начала — за 30, 20, 10 и 5 мин (все виды спорта)
@@ -2069,6 +2070,12 @@ class TTScanner:
         if not stage or not pre_gate(self.__dict__.setdefault("pre_gate", {}), t["id"], stage, fc["match"]):
             return
         quiet = not TT_PRE_ALL and not (fc["elo"] and abs(fc["match"] - fc["mkt"]) >= TT_PRE_EDGE)
+        if TT_PRE_OFF:
+            if left <= TT_PRE_SEND:    # записываем прогнозы для самообучения, но ничего не шлём и не ставим
+                self.learn.log(t, 1, "set", fc["set"], fc["smkt"], self.learn.combine("set", fc["set"], fc["smkt"]))
+                self.learn.log(t, 0, "match", fc["match"], fc["mkt"], self.learn.combine("match", fc["match"], fc["mkt"]))
+                self.learn.log(t, 0, "total", fc["tmean"], None, None)
+            return
         if left > TT_PRE_SEND:      # ранние этапы — только прогноз (записываем и ставим ближе к началу)
             if quiet:
                 return
