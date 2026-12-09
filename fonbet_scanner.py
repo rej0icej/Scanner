@@ -595,6 +595,43 @@ def dump():
         json.dump(out, f, ensure_ascii=False, indent=1)
 
 
+def hl_probe2():
+    """Разведка-2: пагинация списка и статистика сыгранного матча. Тратит 2 запроса."""
+    from datetime import timedelta
+    key = load_cfg().get("hl_key")
+    if not key:
+        print("Сначала: python3 fonbet_scanner.py setup")
+        return
+    day = (datetime.utcnow() - timedelta(days=1)).strftime("%Y-%m-%d")
+    out = {}
+    code, hdr, body = hl_get(f"/matches?date={day}&limit=100&offset=0", key)
+    print(f"1) /matches {day} → {code}  {hdr}")
+    out["matches"] = {"code": code, "headers": hdr, "body": body[:30000]}
+    fid = None
+    try:
+        d = json.loads(body)
+        meta = {k: v for k, v in d.items() if k != "data"} if isinstance(d, dict) else {}
+        items = d.get("data", []) if isinstance(d, dict) else d
+        print(f"   кроме data: {json.dumps(meta, ensure_ascii=False)[:400]}")
+        print(f"   матчей в ответе: {len(items)}")
+        for it in items:
+            st = it.get("state") or {}
+            if str(st.get("description", "")).lower() in ("finished", "finished after extra time", "ft"):
+                fid = it.get("id")
+                print(f"   сыгран: {it['homeTeam']['name']} – {it['awayTeam']['name']}  state={json.dumps(st, ensure_ascii=False)}")
+                break
+    except Exception as e:
+        print(f"   не разобрал: {e}")
+    if fid:
+        code, hdr, body = hl_get(f"/statistics/{fid}", key)
+        out["statistics"] = {"code": code, "headers": hdr, "body": body[:30000]}
+        print(f"2) /statistics/{fid} → {code}")
+        print("   " + body[:1400].replace("\\", ""))
+    with open(os.path.join(DIR, "hl_probe2.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=1)
+    print("Сохранено в hl_probe2.json")
+
+
 def apply_cfg():
     global TG_TOKEN
     TG_TOKEN = load_cfg().get("token") or TG_TOKEN
@@ -604,6 +641,6 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     apply_cfg()
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "dump": dump}.get(cmd, run)()
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
