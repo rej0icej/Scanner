@@ -51,7 +51,7 @@ HL_SCAN_EVERY = 900      # раз в 15 мин сам смотрит самый 
 # --- VALUE-модель ---
 BANK = 10000             # банк (меняется через setup)
 EV_MIN = 6               # сообщать, если ожидаемая доходность >= 6%
-VALUE_ODDS = (1.40, 4.00)
+VALUE_ODDS = (1.60, 4.00)
 VALUE_MIN, VALUE_MAX = 15, 85
 BLEND = 0.5              # доля модели в оценке, остальное — рынок
 PRIOR_GOALS, PRIOR_W = 2.6, 30
@@ -73,7 +73,7 @@ TT_SWING_FROM, TT_SWING_TO = 0.40, 0.65               # ПЕРЕЛОМ: шанс
 # --- Настольный теннис ---
 TT_ON = True             # сканировать настольный теннис (те же данные Фонбета, без доп. трафика)
 TT_EV_MIN = 8            # value по теннису — от +8% (модель проще, порог выше)
-TT_ODDS = (1.30, 4.00)
+TT_ODDS = (1.60, 4.00)
 TT_MIN_POINTS = 18       # не считать value, пока в матче сыграно меньше очков
 TT_PRIOR = 60            # «вес» оценки рынка в очках: чем больше, тем осторожнее модель (подбирается сам по базе)
 TT_PRIOR_GRID = (15, 25, 40, 60, 90, 130)
@@ -3142,16 +3142,17 @@ DEC_RULE_MIN = 60        # переключаться не раньше, чем 
 DEC_RULE_NAME = {"ev": "по выгоде кэфа", "p": "по вероятности"}
 
 
-DEC_ODD_MIN, DEC_ODD_MAX = 1.60, 1.70     # 🟢/🟡 — только с кэфом в этом диапазоне
+DEC_ODD_MIN = 1.60        # 🟢/🟡 — только с кэфом от 1.60
+DEC_VALUE = 1.05          # ...и только value: кэф выше справедливого (1/шанс) хотя бы на 5%
 
 
 def odd_from(p):
     """С какого кэфа брать: не ниже 1.60 и не ниже справедливого + 5%."""
-    return max(DEC_ODD_MIN, 1.05 / p)
+    return max(DEC_ODD_MIN, DEC_VALUE / p)
 
 
 def odd_hint(p):
-    return f" · брать от {odd_from(p):.2f} до {DEC_ODD_MAX:.2f}"
+    return f" · брать от {odd_from(p):.2f}"
 
 
 def _dec_one(cands, risky, rule):
@@ -3179,10 +3180,10 @@ def _dec_one(cands, risky, rule):
         if risky and lvl == "БРАТЬ":
             lvl, why = "ОСТОРОЖНО", "лига с риском договорных"
         if lvl != "ПРОПУСК":
-            if odd and not (DEC_ODD_MIN <= odd <= DEC_ODD_MAX):
-                lvl, why = "ПРОПУСК", f"кэф {odd} вне {DEC_ODD_MIN:.2f}–{DEC_ODD_MAX:.2f}"
-            elif not odd and odd_from(p) > DEC_ODD_MAX:
-                lvl, why = "ПРОПУСК", f"нужен кэф от {odd_from(p):.2f} — выше {DEC_ODD_MAX:.2f}"
+            if odd and odd < DEC_ODD_MIN:
+                lvl, why = "ПРОПУСК", f"кэф {odd} ниже {DEC_ODD_MIN:.2f}"
+            elif odd and odd < odd_from(p):
+                lvl, why = "ПРОПУСК", f"не value: кэф {odd}, а брать от {odd_from(p):.2f} (справедливый {1 / p:.2f})"
         d = {"lvl": lvl, "label": label, "p": p, "key": key, "risky": risky, "odd": odd, "ev": ev, "why": why,
              "rule": rule, "raw": raw}
         if rule == "ev":
