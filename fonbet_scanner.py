@@ -3326,6 +3326,73 @@ def streak_lines(db):
     return out
 
 
+SPORT_DBS = (("tt", "🏓 Настольный теннис"), ("football", "⚽ Футбол"), ("hockey", "🏒 Хоккей"),
+             ("tennis", "🎾 Большой теннис"), ("cyber", "🎮 Киберфутбол"))
+
+
+def _roi(rows):
+    """rows: [(odd, ok)] → (n, заходит, ROI, погрешность ROI)."""
+    n = len(rows)
+    if not n:
+        return 0, 0, 0, 0
+    x = [(o - 1) if k else -1.0 for o, k in rows]
+    m = sum(x) / n
+    sd = (sum((v - m) ** 2 for v in x) / max(1, n - 1)) ** 0.5
+    return n, sum(k for _, k in rows) / n, m, sd / n ** 0.5
+
+
+def compare_report():
+    """Какой вид спорта даёт больше точных прогнозов и где реально плюс — по всем базам сразу."""
+    res = []
+    for name, title in SPORT_DBS:
+        path = db_path(name)
+        if not os.path.exists(path):
+            continue
+        try:
+            db = sqlite3.connect(path)
+            rows = db.execute("SELECT lvl, label, p, odd, ok FROM dec_log").fetchall()
+            db.close()
+        except sqlite3.Error:
+            continue
+        if not rows:
+            continue
+        act = [r for r in rows if r[0] != "ПРОПУСК"]
+        hit = sum(r[4] for r in act) / len(act) if act else None
+        val = [(o, k) for _, _, p, o, k in rows if o and p and o >= DEC_ODD_MIN and p * o >= DEC_VALUE]
+        n, w, roi, se = _roi(val)
+        mk = {}
+        for _, lb, p, o, k in rows:
+            if o and p and o >= DEC_ODD_MIN and p * o >= DEC_VALUE:
+                mk.setdefault(mkt_type(lb), []).append((o, k))
+        res.append((title, len(rows), len(act), hit, n, w, roi, se,
+                    {t: _roi(v) for t, v in mk.items() if len(v) >= 10}))
+    if not res:
+        return "Сыгравших решений пока нет ни в одном виде спорта."
+    out = ["📊 СРАВНЕНИЕ ВИДОВ СПОРТА (все сыгравшие решения)"]
+    for title, tot, na, hit, n, w, roi, se, mk in sorted(res, key=lambda r: -(r[6] - 2 * r[7]) if r[4] >= 30 else 9):
+        out.append(f"\n{title}")
+        out.append(f"  решений всего {tot}; 🟢+🟡: {na}" + (f", заходит {hit:.0%}" if hit is not None else ""))
+        if n:
+            if n < 30:
+                verdict = "мало ставок — пока не вывод"
+            elif roi - 2 * se > 0:
+                verdict = "✅ ПЛЮС подтверждён"
+            elif roi + 2 * se < 0:
+                verdict = "❌ минус подтверждён"
+            else:
+                verdict = "≈ около нуля — пока не ясно"
+            out.append(f"  кэф от 1.60 + value: {n} ст., заходит {w:.0%}, ROI {roi:+.1%} (±{2 * se:.0%}) → {verdict}")
+        else:
+            out.append("  ставок с кэфом от 1.60 и value пока нет")
+        if mk:
+            out.append("  по рынкам: " + " · ".join(f"{t} {v[0]} ст. ROI {v[2]:+.0%}" for t, v in sorted(mk.items())))
+    best = [r for r in res if r[4] >= 30 and r[6] - 2 * r[7] > 0]
+    out.append("\n" + (f"Итог: плюс подтверждён — {', '.join(r[0] for r in best)}. Ставить одинаковой суммой, 1–2% банка."
+                        if best else "Итог: подтверждённого плюса пока нет ни в одном виде спорта. "
+                                     "«±» — погрешность: пока ROI в её пределах, плюс может быть удачей."))
+    return "\n".join(out)
+
+
 def odds_lines(db):
     """Решения 🟢+🟡 по диапазонам кэфа: как часто заходили и сколько принесли (ставка 1 на каждое)."""
     allr = [(odd, ok) for _, lvl, _, odd, ok in dec_log_rows(db) if lvl != "ПРОПУСК"]
@@ -5200,6 +5267,8 @@ def bot_answer(text, sc, tt):
     ans = pick_best(text, dbs)
     if ans:
         return ans
+    if q in ("сравнение", "сравни", "compare", "спорт"):
+        return compare_report()
     if q in ("кэфы", "кэф", "коэффициенты", "odds"):
         parts = []
         for route, db in ([("tt", tt.db)] if getattr(tt, "db", None) else []) + ([("fb", sc.db)] if getattr(sc, "db", None) else []) \
@@ -6239,7 +6308,7 @@ if __name__ == "__main__":
         BOARD = False
         C = {k: "" for k in C}
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "tg": tg_check,
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "tg": tg_check, "compare": lambda: print(compare_report()),
          "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check, "api": api_check, "daily": daily_cmd}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
