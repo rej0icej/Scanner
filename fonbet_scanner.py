@@ -78,6 +78,9 @@ HOT_DROP_HOCKEY = 20      # 🔥 хоккей: кэф на победу упал
 HOT_DROP_TENNIS = 25      # 🔥 большой теннис: кэф упал на 25%+ без смены счёта по сетам
 HOCKEY_BREW = 1.3         # 🔥 хоккей ГОЛ НАЗРЕВАЕТ: темп голов по кэфам вырос в 1.3 раза за 5 мин без гола
 TENNIS_UPSET = 2.2        # 🔥 большой теннис: сет взял игрок, у которого кэф на матч был ≥ 2.2
+# Хоккей: без шорт-хоккея и мини-форматов («2x2», «3x5», «3x10», «Магнитка Опен», MNHL, «Дневной турнир №…»)
+HOCKEY_SKIP_RE = re.compile(r"\d+\s*[xх×]\s*\d+|шорт|short|опен|open|mnhl|турнир\s*№|кибер|cyber|esport|"
+                            r"симуляц|виртуал|virtual|3\s*на\s*3|2\s*на\s*2", re.I)
 TENNIS_SKIP = ("itf", "итф", "utr", "exhibition", "выставоч")
 ROUTE_NAMES = {"fb": "⚽ футбол", "tt": "🏓 настольный теннис", "hockey": "🏒 хоккей", "tennis": "🎾 большой теннис",
                "hot": "🔥 только важное (копия)"}
@@ -2229,6 +2232,8 @@ class SportScanner:
         roots = {i for i, x in line.sports.items() if str(x.get("name", "")).strip().lower() == self.root}
         segs = {i: str(x.get("name", "")) for i, x in line.sports.items() if x.get("parentId") in roots
                 and not any(w in str(x.get("name", "")).lower() for w in SKIP_WORDS)}
+        if self.sport == "hockey":
+            segs = {i: n for i, n in segs.items() if not HOCKEY_SKIP_RE.search(n)}
         if self.sport == "tennis" and TENNIS_ONLY:
             segs = {i: n for i, n in segs.items() if any(w in n.lower() for w in TENNIS_ONLY)
                     and not any(w in n.lower() for w in TENNIS_SKIP)}
