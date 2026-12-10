@@ -112,6 +112,7 @@ LEARN_REPORT = 6 * 3600   # отчёт «📚 ОБУЧЕНИЕ» в Telegram р�
 VALUE_MUTE_N, VALUE_MUTE_ROI = 40, -5   # VALUE-рынок в минусе (ROI < −5% после 40 ставок) — молчит в Telegram,
                                         # но продолжает ставить «на бумаге»; вернётся, когда выйдет в плюс
 LEARN_L2 = 0.02           # осторожность обучения (тянет веса к «модель и рынок пополам»)
+TT_FIRE_MIN = 0.55       # 🔥-сообщение — с шансом от 55% (цвет покажет, стоит ли ставить)
 TT_FIRE_SETS = (2, 3)   # 🔥 по этим сетам — отдельное сообщение «кто выиграет сет»
 HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
 AHEAD_ONLY = True        # хоккей, большой теннис, футбол: только live, прогноз НАПЕРЁД (следующие периоды/сеты/тайм,
@@ -2419,17 +2420,28 @@ class TTScanner:
             st = "начало " + (datetime.fromtimestamp(t["start"]).strftime("%H:%M") if t.get("start") else "скоро")
         return f"🏓 {t['t1']} – {t['t2']} · {st}" + (" · ⚠️ договорные" if t["risky"] else "")
 
-    def fire_set(self, t, decs):
-        """🔥 Отдельное короткое сообщение: кто выиграет 2-й и 3-й сет — один раз на сет, до его начала."""
-        k = t["cur_no"] + 1
-        if k not in TT_FIRE_SETS or FORECASTS == "off":
+    def fire_set(self, t, cands):
+        """🔥 Отдельное короткое сообщение: кто выиграет 2-й и 3-й сет — один раз на сет:
+        в перерыве перед ним (или в самом начале сета, пока счёт в нём не больше 3:3)."""
+        if FORECASTS == "off":
             return
         sent = self.__dict__.setdefault("fired", {})
-        if (t["id"], k) in sent:
-            return
-        d = next((d for d in decs if d["key"][0] == "set" and d["key"][1] == k and len(d["key"]) == 3), None)
-        if not d:
-            return
+        best = {}
+        for c in cands:
+            key = c[3]
+            if key[0] != "set" or key[1] not in TT_FIRE_SETS or (t["id"], key[1]) in sent:
+                continue
+            early = len(key) == 4 and key[1] == t["cur_no"] and sum(t["cur"]) <= 6
+            ahead = len(key) == 3 and key[1] == t["cur_no"] + 1
+            if early or ahead:
+                x = decide([c], t["risky"], self.db)
+                d = best.get(key[1])
+                if x and x["p"] >= TT_FIRE_MIN and (d is None or (x.get("odd") and not d.get("odd"))):
+                    best[key[1]] = x
+        for k, d in sorted(best.items()):
+            self._fire(t, k, d, sent)
+
+    def _fire(self, t, k, d, sent):
         sent[(t["id"], k)] = time.time()
         if len(sent) > 3000:
             for x in sorted(sent, key=sent.get)[:1000]:
@@ -2437,7 +2449,9 @@ class TTScanner:
         nm = t["t1"] if d["key"][2] == 1 else t["t2"]
         odd = f" @ {d['odd']}" if d.get("odd") else odd_hint(d["p"], d["key"])
         self.tg.send(f"🔥 {k}-й сет · ПОБЕДА: {nm}{odd} ({pct(d['p'])}) → {DEC_ICON[d['lvl']]}\n"
-                     f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}\n{t['league']}"
+                     f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}"
+                     + (f" · {k}-й сет уже идёт, счёт {t['cur'][0]}:{t['cur'][1]}" if len(d["key"]) == 4 else "")
+                     + f"\n{t['league']}"
                      + (" · ⚠️ договорные" if t["risky"] else ""), route="tt")
 
     def send(self, t, kind, text, key, top="", short=False, quiet=False):
@@ -3031,7 +3045,7 @@ class TTScanner:
                     dec, extra = act[0], act[1:]
                 else:
                     extra = []
-            self.fire_set(t, decs)
+            self.fire_set(t, cands)
             if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""), top=dec_head(dec),
                          short=short, quiet=is_quiet(dec)) \
                     and TT_TG_KINDS is not None and "ПРОГНОЗ" in TT_TG_KINDS and FORECASTS != "off":
