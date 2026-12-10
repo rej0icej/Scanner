@@ -2437,7 +2437,7 @@ class TTScanner:
                 x = tt_strict(tt_flip(t, decide([c], t["risky"], self.db), league_key(t.get("league"))),
                               league_key(t.get("league")), self.db)
                 d = best.get(key[1])
-                if x and x["p"] >= TT_FIRE_MIN and (d is None or (x.get("odd") and not d.get("odd"))):
+                if x and (x["p"] >= TT_FIRE_MIN or x["label"].startswith("🔄")) and (d is None or (x.get("odd") and not d.get("odd"))):
                     best[key[1]] = x
         for k, d in sorted(best.items()):
             self._fire(t, k, d, sent)
@@ -2923,6 +2923,7 @@ class TTScanner:
                 cands.append((f"матч — {t['t1'] if pr['match'] >= 0.5 else t['t2']}", max(pmc, 1 - pmc), 2,
                               ("match", 1 if pr["match"] >= 0.5 else 2), t["p1"] if pr["match"] >= 0.5 else t["p2"],
                               pr["match"]))
+            self.fire_set(t, cands)              # 🔥 2-й и 3-й сет — отдельно и всегда, что бы ни было дальше
             cands = dec_once(self.track.get(t["id"]), cands)
             dec = decide(cands, t["risky"], self.db)
             short = False
@@ -3051,7 +3052,6 @@ class TTScanner:
                     dec, extra = act[0], act[1:]
                 else:
                     extra = []
-            self.fire_set(t, cands)
             if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""), top=dec_head(dec),
                          short=short, quiet=is_quiet(dec)) \
                     and TT_TG_KINDS is not None and "ПРОГНОЗ" in TT_TG_KINDS and FORECASTS != "off":
