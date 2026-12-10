@@ -21,7 +21,7 @@ VALUE (модель по xG Highlightly считает, что кэф Фонбе
 Вероятности: футбол — кто забьёт следующий гол и гол за 10 мин; теннис — шанс взять сет и матч.
 Живое табло на экране; в Telegram боту можно написать «тт», «футбол» или имя команды/игрока.
 """
-import difflib, http.client, math, gzip, json, os, queue, re, sqlite3, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import bisect, difflib, http.client, math, gzip, json, os, queue, re, sqlite3, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from collections import deque
 from datetime import datetime, timezone
 
@@ -111,6 +111,8 @@ LEARN_EVERY = 1800        # переобучение раз в 30 мин
 LEARN_REPORT = 6 * 3600   # отчёт «📚 ОБУЧЕНИЕ» в Telegram раз в 6 часов
 VALUE_MUTE_N, VALUE_MUTE_ROI = 40, -5   # VALUE-рынок в минусе (ROI < −5% после 40 ставок) — молчит в Telegram,
                                         # но продолжает ставить «на бумаге»; вернётся, когда выйдет в плюс
+STAGE_LEARN = (2, 3)      # 2-й и 3-й сет — своё обучение (свои веса поверх общих)
+STAGE_MIN, STAGE_L2 = 300, 0.05
 LEARN_L2 = 0.02           # осторожность обучения (тянет веса к «модель и рынок пополам»)
 TT_FIRE_ONLY = True      # в чат настольного тенниса — только 🔥 на 2-й и 3-й сет и их итоги; остальное считается молча
 FIRE_RE = re.compile(r"^(✅ |❌ )?🔥 \d-й сет")
@@ -1549,6 +1551,232 @@ def tt_set_total_over(a, b, p, line):
     return f(a, b)
 
 
+def tt_set_dist(a, b, p, cap=34):
+    """Распределение итогового числа очков в сете (до 11, разница 2) из счёта a:b; p — шанс 1-го взять очко."""
+    q = 1 - p
+    dist, frontier = {}, {(a, b): 1.0}
+    while frontier:
+        nxt = {}
+        for (x, y), pr in frontier.items():
+            if (x >= 11 or y >= 11) and abs(x - y) >= 2:
+                dist[x + y] = dist.get(x + y, 0.0) + pr
+            elif x >= 10 and y >= 10 and x == y:
+                e, tot, rem = p * p + q * q, x + y + 2, pr        # «больше-меньше»: конец через 2 очка с шансом e
+                while tot < cap:
+                    dist[tot] = dist.get(tot, 0.0) + rem * e
+                    rem *= 1 - e
+                    tot += 2
+                dist[tot] = dist.get(tot, 0.0) + rem
+            else:
+                nxt[(x + 1, y)] = nxt.get((x + 1, y), 0.0) + pr * p
+                nxt[(x, y + 1)] = nxt.get((x, y + 1), 0.0) + pr * q
+        frontier = nxt
+    return dist
+
+
+def tt_point_p(P, a=0, b=0):
+    """Обратная к tt_set_prob: какой шанс взять очко даёт шанс P взять сет из счёта a:b."""
+    P = min(0.985, max(0.015, P))
+    lo, hi = 0.2, 0.8
+    for _ in range(28):
+        mid = (lo + hi) / 2
+        if tt_set_prob(a, b, mid) < P:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+# ---- Тотал очков сета: обучение на всех законченных сетах базы ----
+SETTOT_STEP = 0.0025                     # сетка «перевеса в очке» 0…0.2
+SETTOT_S = [round(0.2 + 0.1 * i, 2) for i in range(13)]       # сжатие перевеса 0.2…1.4
+SETTOT_MIN, SETTOT_FAM_MIN = 600, 500
+_SETTOT = {}
+
+
+def _settot_tab():
+    if not _SETTOT:
+        dists = [tt_set_dist(0, 0, 0.5 + i * SETTOT_STEP) for i in range(81)]
+        _SETTOT["log"] = [{T: math.log(max(v, 1e-9)) for T, v in ds.items()} for ds in dists]
+        _SETTOT["over"] = [sum(v for T, v in ds.items() if T > 18.5) for ds in dists]
+        grid = [0.2 + i * 0.001 for i in range(601)]
+        _SETTOT["inv"] = (grid, [tt_set_prob(0, 0, x) for x in grid])
+    return _SETTOT
+
+
+def _pp0(P):
+    grid, sp = _settot_tab()["inv"]
+    return grid[min(len(grid) - 1, bisect.bisect_left(sp, P))]
+
+
+def _didx(d):
+    return min(80, int(abs(d) / SETTOT_STEP + 0.5))
+
+
+def settot_rows(db, limit=12000):
+    """Законченные сеты с кэфом Фонбета и нашей моделью на начало сета: (очков, перевес по рынку, по модели,
+    прошлый сет: 1 — «больше-меньше»/11:9, 2 — разгром до 15 очков, 0 — иначе, лига)."""
+    try:
+        rows = db.execute("SELECT h.league, h.sets, p.stage, p.pk, p.pm FROM tt_hist h JOIN tt_pred p "
+                          "ON p.id = h.id AND p.kind = 'set' WHERE p.pk IS NOT NULL AND p.pm IS NOT NULL "
+                          "AND p.stage BETWEEN 1 AND 7 ORDER BY h.ts DESC LIMIT ?", (limit,)).fetchall()[::-1]
+    except sqlite3.Error:
+        return []
+    out = []
+    for lg, sets, k, pk, pm in rows:
+        sc, k = (sets or "").split(), int(k)
+        if len(sc) < k:
+            continue
+        try:
+            a, b = (int(x) for x in sc[k - 1].split("-"))
+            prev = sum(int(x) for x in sc[k - 2].split("-")) if k >= 2 else None
+        except ValueError:
+            continue
+        if max(a, b) < 11 or abs(a - b) < 2:
+            continue
+        cat = 0 if prev is None else 1 if prev >= 20 else 2 if prev <= 15 else 0
+        fam = league_family(league_key(lg)) or league_key(lg)
+        out.append((a + b, _pp0(pk) - 0.5, _pp0(pm) - 0.5, cat, fam))
+    return out
+
+
+def _settot_d(dm, dd, cat, P, fam=None):
+    s = (P.get("fam") or {}).get(fam, P["s"])
+    f = P["cc"] if cat == 1 else P["cb"] if cat == 2 else 1.0
+    w = P["w"] if dm is not None else 0.0
+    return s * f * (w * (dm or 0.0) + (1 - w) * dd)
+
+
+def _settot_ll(rows, P):
+    tab = _settot_tab()["log"]
+    return sum(tab[_didx(_settot_d(dm, dd, cat, P, fam))].get(T, -20.7) for T, dm, dd, cat, fam in rows) / len(rows)
+
+
+def _settot_brier(rows, P):
+    ov = _settot_tab()["over"]
+    return sum((ov[_didx(_settot_d(dm, dd, cat, P, fam))] - (T > 18.5)) ** 2 for T, dm, dd, cat, fam in rows) / len(rows)
+
+
+def _settot_grid(rows):
+    best = None
+    for sv in SETTOT_S:
+        for w in (0.0, 0.25, 0.5, 0.75, 1.0):
+            P = {"s": sv, "w": w, "cc": 1.0, "cb": 1.0}
+            ll = _settot_ll(rows, P)
+            if best is None or ll > best[0]:
+                best = (ll, P)
+    P = best[1]
+    for cc in (0.7, 0.85, 1.0, 1.15, 1.3):
+        for cb in (0.7, 0.85, 1.0, 1.15, 1.3):
+            Q = dict(P, cc=cc, cb=cb)
+            ll = _settot_ll(rows, Q)
+            if ll > best[0]:
+                best = (ll, Q)
+    return best[1]
+
+
+def settot_fit(db):
+    """Учится по всем законченным сетам: насколько сеты на деле ближе/дальше, чем говорит кэф Фонбета и наша модель,
+    сколько верить рынку, а сколько своей модели, и как влияет прошлый сет («больше-меньше» или разгром).
+    Включается, только если на свежих сетах, которых обучение не видело, точнее, чем без обучения."""
+    rows = settot_rows(db)
+    n = len(rows)
+    info = {"n": n, "ok": False, "ts": time.time()}
+    if n < SETTOT_MIN:
+        return info
+    cut = int(n * 0.75)
+    tr, te = rows[:cut], rows[cut:]
+    P = _settot_grid(tr)
+    mkt = {"s": 1.0, "w": 1.0, "cc": 1.0, "cb": 1.0}      # без обучения: перевес как в кэфе Фонбета
+    mod = {"s": 1.0, "w": 0.0, "cc": 1.0, "cb": 1.0}      # без обучения: перевес по нашей модели
+    rate = sum(T > 18.5 for T, *_ in tr) / len(tr)
+    info.update(over=sum(T > 18.5 for T, *_ in rows) / n, deuce=sum(T >= 22 for T, *_ in rows) / n,
+                ll=(_settot_ll(te, mkt), _settot_ll(te, mod), _settot_ll(te, P)),
+                brier=(sum((rate - (T > 18.5)) ** 2 for T, *_ in te) / len(te), _settot_brier(te, mkt),
+                       _settot_brier(te, mod), _settot_brier(te, P)))
+    info["dflt"] = "mkt" if info["ll"][0] >= info["ll"][1] else "mod"     # что точнее без обучения
+    if info["ll"][2] <= max(info["ll"][0], info["ll"][1]) + 0.001:
+        return info                     # обучение не точнее — остаёмся на расчёте как есть
+    P = _settot_grid(rows)
+    fams = {}
+    for T, dm, dd, cat, fam in rows:
+        fams.setdefault(fam, []).append((T, dm, dd, cat, fam))
+    fs = {}
+    for fam, rs in fams.items():
+        if len(rs) < SETTOT_FAM_MIN:
+            continue
+        bf = max(SETTOT_S, key=lambda sv: _settot_ll(rs, dict(P, fam={fam: sv})))
+        fs[fam] = round((len(rs) * bf + SETTOT_FAM_MIN * P["s"]) / (len(rs) + SETTOT_FAM_MIN), 3)
+    P["fam"] = fs
+    info.update(P, ok=True)
+    return info
+
+
+def settot_report(st=None):
+    st = st or AUTO.get("settot") or {}
+    if not st:
+        return "🎯 Тотал очков сета: обучение ещё не запускалось"
+    if st["n"] < SETTOT_MIN:
+        return f"🎯 Тотал очков сета: копит законченные сеты ({st['n']} из {SETTOT_MIN})"
+    ll, br = st["ll"], st["brier"]
+    out = [f"🎯 Тотал очков сета: обучено на {st['n']} сетах · больше 18.5 очков было в {st['over']:.0%}, "
+           f"«больше-меньше» (22+) — в {st['deuce']:.0%}",
+           f"  ошибка на свежих сетах (меньше — лучше): просто доля ТБ {br[0]:.3f} · по кэфу Фонбета {br[1]:.3f} · "
+           f"по нашей модели {br[2]:.3f} · после обучения {br[3]:.3f}"
+           + (" → обучение включено ✅" if st["ok"] else " → обучение не точнее, считаю без него")]
+    if st["ok"]:
+        sh = st["s"]
+        out.append(f"  выучил: перевес в очке ×{sh:.2f} ({'сеты на деле ровнее, чем в кэфах' if sh < 0.95 else 'сеты на деле с бо́льшим перевесом' if sh > 1.05 else 'как в кэфах'}) · "
+                   f"вес рынка {st['w']:.0%} · после «больше-меньше» ×{st['cc']:.2f} · после разгрома ×{st['cb']:.2f}"
+                   + (f" · своё по {len(st['fam'])} лигам" if st.get("fam") else ""))
+    lc = st.get("live")
+    if lc:
+        out.append(f"  прогнозы по ходу сета: {lc[0]} проверено, угадано {lc[1]:.0%}"
+                   + (" · калибровка по ним включена" if st.get("cal") else ""))
+    return "\n".join(out)
+
+
+def settot_live_cal(db, st):
+    """Вторая ступень: калибровка прогнозов по ходу сета на их же итогах (когда накопится 300+)."""
+    try:
+        rows = db.execute("SELECT pover, yo, ok FROM settot_log WHERE pover IS NOT NULL AND yo IS NOT NULL "
+                          "ORDER BY ts DESC LIMIT 4000").fetchall()[::-1]
+    except sqlite3.Error:
+        return
+    if rows:
+        st["live"] = (len(rows), sum(r[2] for r in rows) / len(rows))
+    if len(rows) < 300:
+        return
+    cut = int(len(rows) * 0.75)
+
+    def fit(data):
+        a, b = 0.0, 1.0
+        for _ in range(30):            # Ньютон для 2 параметров: y ~ sigm(a + b·logit(p))
+            ga = gb = haa = hab = hbb = 0.0
+            for p_, y, _ in data:
+                x = logit(p_)
+                z = sigm(a + b * x)
+                ga += z - y
+                gb += (z - y) * x
+                h = z * (1 - z)
+                haa += h
+                hab += h * x
+                hbb += h * x * x
+            haa += 1e-3
+            hbb += 1e-3
+            det = haa * hbb - hab * hab
+            if det <= 0:
+                break
+            a -= (hbb * ga - hab * gb) / det
+            b -= (haa * gb - hab * ga) / det
+        return a, b
+    a, b = fit(rows[:cut])
+    raw = sum((p_ - y) ** 2 for p_, y, _ in rows[cut:]) / (len(rows) - cut)
+    cal = sum((sigm(a + b * logit(p_)) - y) ** 2 for p_, y, _ in rows[cut:]) / (len(rows) - cut)
+    if cal < raw - 0.001:
+        st["cal"] = fit(rows)
+
+
 def tt_match_prob(sa, sb, cur_set_p, set_p, need=3):
     """Вероятность выиграть матч (до need сетов): текущий сет с вероятностью cur_set_p, дальше set_p."""
     memo = {}
@@ -2267,15 +2495,7 @@ class TTLearn:
                 w = list(prior)
             X = [self.feats(pm, pk, *c) for pm, pk, _, *c in rows]
             Y = [r[2] for r in rows]
-            n, k = len(rows), len(prior)
-            for _ in range(200):
-                g = [0.0] * k
-                for x, y in zip(X, Y):
-                    e = sigm(sum(a * b for a, b in zip(w, x))) - y
-                    for j in range(k):
-                        g[j] += e * x[j]
-                w = [w[j] - 0.5 * (g[j] / n + LEARN_L2 * (w[j] - prior[j])) for j in range(k)]
-            self.w[kind] = w
+            self.w[kind] = self._gd(X, Y, w, prior, LEARN_L2, 200)
         # калибровка: когда говорили «60–70%», как часто сбывалось на деле
         self.cal = {}
         for kind in ("set", "next", "match", "tover"):
@@ -2306,15 +2526,97 @@ class TTLearn:
                 v[2] += st
         except sqlite3.Error:
             pass
+        try:
+            self.fit_stages()            # после общих весов и калибровки — на них опирается
+        except Exception as e:
+            LOG.append(f"⚠️ обучение 2-го/3-го сета: {e}")
         self.fit_ts = time.time()
 
-    def calib(self, kind, p):
+    @staticmethod
+    def _gd(X, Y, w, prior, l2, iters):
+        """Обучение весов (логистическая регрессия, градиентный спуск), веса тянутся к prior."""
+        n, k = len(X), len(prior)
+        w = list(w)
+        for _ in range(iters):
+            g = [0.0] * k
+            for x, y in zip(X, Y):
+                e = sigm(sum(a * b for a, b in zip(w, x))) - y
+                for j in range(k):
+                    g[j] += e * x[j]
+            w = [w[j] - 0.5 * (g[j] / n + l2 * (w[j] - prior[j])) for j in range(k)]
+        return w
+
+    def fit_stages(self):
+        """Своё обучение для 2-го и 3-го сета: веса стартуют с общих и тянутся к ним, но подстраиваются под
+        именно этот сет. Включаются, только если на свежих прогнозах, которых обучение не видело, точнее общих."""
+        info = {}
+        for kind in ("set", "next"):
+            base = self.w.get(kind)
+            for st in STAGE_LEARN:
+                key = f"{kind}@{st}"
+                self.w.pop(key, None)
+                q, args = ("stage=?", (st,)) if kind == "set" else ("stage BETWEEN ? AND ?", (st * 10, st * 10 + 9))
+                rows = self.db.execute(f"SELECT pm, pk, y, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10 FROM tt_pred "
+                                       f"WHERE kind=? AND {q} AND y IS NOT NULL ORDER BY ts DESC LIMIT 4000",
+                                       (kind, *args)).fetchall()[::-1]
+                self.n[key] = len(rows)
+                if not base or len(rows) < STAGE_MIN:
+                    info[key] = (len(rows), None)
+                    continue
+                X = [self.feats(pm, pk, *c) for pm, pk, _, *c in rows]
+                Y = [r[2] for r in rows]
+                cut = int(len(rows) * 0.75)
+                ws = self._gd(X[:cut], Y[:cut], base, base, STAGE_L2, 120)
+                br = lambda w: sum((sigm(sum(a * b for a, b in zip(w, x))) - y) ** 2
+                                   for x, y in zip(X[cut:], Y[cut:])) / (len(rows) - cut)
+                bp, bs = br(base), br(ws)
+                mk = [(r[1] - r[2]) ** 2 for r in rows[cut:] if r[1] is not None]
+                bm = sum(mk) / len(mk) if mk else None
+                use = bs < bp - 0.0002
+                if use:
+                    self.w[key] = self._gd(X, Y, base, base, STAGE_L2, 120)
+                info[key] = (len(rows), bp, bs, bm, use)
+        # калибровка каждого из этих сетов отдельно
+        for st in STAGE_LEARN:
+            tab = {}
+            for pf, y in self.db.execute("SELECT pf, y FROM tt_pred WHERE kind='set' AND stage=? AND y IS NOT NULL "
+                                         "AND pf IS NOT NULL ORDER BY ts DESC LIMIT 4000", (st,)):
+                f = max(pf, 1 - pf)
+                v = tab.setdefault(min(9, max(5, int(f * 10))), [0, 0])
+                v[0] += 1
+                v[1] += (pf >= 0.5) == (y == 1)
+            self.cal[f"set@{st}"] = tab
+        self.stage_info = info
+
+    def stage_report(self):
+        si = getattr(self, "stage_info", {}) or {}
+        out = []
+        for st in STAGE_LEARN:
+            parts = []
+            for kind, nm in (("next", f"по ходу {st - 1}-го"), ("set", "в начале сета")):
+                v = si.get(f"{kind}@{st}")
+                if not v:
+                    continue
+                if v[1] is None:
+                    parts.append(f"{nm}: копит ({v[0]} из {STAGE_MIN})")
+                else:
+                    parts.append(f"{nm}: {v[0]} прогн., ошибка общая {v[1]:.3f} · своя {v[2]:.3f}"
+                                 + (f" · рынок {v[3]:.3f}" if v[3] is not None else "")
+                                 + (" → свои веса ✅" if v[4] else " → общие (свои не точнее)"))
+            if parts:
+                out.append(f"{st}-й сет — " + "; ".join(parts))
+        return ("🧠 Своё обучение 2-го и 3-го сета:\n  " + "\n  ".join(out)) if out else ""
+
+    def calib(self, kind, p, stage=None):
         """Поправка на самоуверенность: если «60–70%» на деле сбывались в 55%, то и сейчас считаем ближе к 55%."""
         if p is None or DEC_CLASSIC:
             return p
-        tab = (getattr(self, "cal", {}) or {}).get(kind) or {}
+        cal = getattr(self, "cal", {}) or {}
         f = max(p, 1 - p)
-        v = tab.get(min(9, max(5, int(f * 10))))
+        b = min(9, max(5, int(f * 10)))
+        v = (cal.get(f"{kind}@{stage}") or {}).get(b) if stage in STAGE_LEARN else None
+        if not v or v[0] < 40:
+            v = (cal.get(kind) or {}).get(b)
         if not v or v[0] < 40:
             return p
         f2 = max(0.5, min(f, (v[1] + 30 * f) / (v[0] + 30)))      # только вниз: смелее, чем показала практика, не делаем
@@ -2331,10 +2633,10 @@ class TTLearn:
         if time.time() - self.fit_ts > LEARN_EVERY:
             self.fit()
 
-    def combine(self, kind, pm, pk, ctx=(0.0, 0.0)):
+    def combine(self, kind, pm, pk, ctx=(0.0, 0.0), stage=None):
         if AUTO.get("market_only") and pk is not None and kind in ("set", "next"):
             return pk                       # страховка автопилота: свой расчёт сейчас хуже рынка
-        w = self.w.get(kind)
+        w = (self.w.get(f"{kind}@{stage}") if stage in STAGE_LEARN else None) or self.w.get(kind)
         if not w:
             return pm if pk is None else BLEND * pm + (1 - BLEND) * pk
         q = sigm(sum(a * b for a, b in zip(w, self.feats(pm, pk, *ctx))))
@@ -2460,8 +2762,8 @@ class TTScanner:
         return f"🏓 {t['t1']} – {t['t2']} · {st}" + (" · ⚠️ договорные" if t["risky"] else "")
 
     def fire_set(self, t, cands):
-        """🔥 Отдельное короткое сообщение: кто выиграет 2-й и 3-й сет — один раз на сет:
-        в перерыве перед ним (или в самом начале сета, пока счёт в нём не больше 3:3)."""
+        """🔥 Запасной вариант: если по ходу прошлого сета прогноз не ушёл (сет пролетел, связь мигнула) —
+        в самом начале 2-го/3-го сета, пока счёт в нём не больше 3:3. Обычно 🔥 уходит раньше — из fire_next."""
         if FORECASTS == "off":
             return
         sent = self.__dict__.setdefault("fired", {})
@@ -2473,8 +2775,7 @@ class TTScanner:
             if TT_STRICT and key[1] in AUTO.get("bad_sets", {}):
                 continue        # этот номер сета по базе уверенно в минусе — 🔥 по нему не шлём, пока не выправится
             early = len(key) == 4 and key[1] == t["cur_no"] and sum(t["cur"]) <= 6
-            ahead = len(key) == 3 and key[1] == t["cur_no"] + 1
-            if early or ahead:
+            if early:
                 x = tt_strict(decide([c], t["risky"], self.db), league_key(t.get("league")), self.db)
                 d = best.get(key[1])
                 if x and x.get("odd") and x["odd"] < TT_FIRE_ODD:
@@ -2483,6 +2784,23 @@ class TTScanner:
                     best[key[1]] = x
         for k, d in sorted(best.items()):
             self._fire(t, k, d, sent)
+
+    def fire_next(self, t, k, q, so):
+        """🔥 Кто выиграет следующий сет (2-й или 3-й) — по ходу предыдущего, когда в нём сыграно 10+ очков:
+        прогноз уже учёл, как идёт этот сет, и своё обучение именно для 2-го/3-го сета."""
+        if k not in TT_FIRE_SETS or FORECASTS == "off":
+            return
+        sent = self.__dict__.setdefault("fired", {})
+        if (t["id"], k) in sent or (TT_STRICT and k in AUTO.get("bad_sets", {})):
+            return
+        f1 = q >= 0.5
+        nm = t["t1"] if f1 else t["t2"]
+        cand = (f"{k}-й сет — {nm}", max(q, 1 - q), 2, ("set", k, 1 if f1 else 2),
+                (so[0] if f1 else so[1]) if so else None)
+        x = tt_strict(decide([cand], t["risky"], self.db), league_key(t.get("league")), self.db)
+        if not x or x["p"] < TT_FIRE_MIN or (x.get("odd") and x["odd"] < TT_FIRE_ODD):
+            return
+        self._fire(t, k, x, sent)
 
     def _fire(self, t, k, d, sent):
         sent[(t["id"], k)] = time.time()
@@ -2494,9 +2812,12 @@ class TTScanner:
         odd = f" @ {d['odd']}" if d.get("odd") else odd_hint(d["p"], d["key"])
         self.tg.send(f"🔥 {k}-й сет · ПОБЕДА: {nm}{odd} ({pct(d['p'])}) → {DEC_ICON[d['lvl']]}\n"
                      f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}"
-                     + (f" · {k}-й сет уже идёт, счёт {t['cur'][0]}:{t['cur'][1]}" if len(d["key"]) == 4 else "")
+                     + (f" · {k}-й сет уже идёт, счёт {t['cur'][0]}:{t['cur'][1]}" if len(d["key"]) == 4
+                        else f" · идёт {t['cur_no']}-й, {t['cur'][0]}:{t['cur'][1]}" if k == t["cur_no"] + 1 else "")
                      + f"\n{t['league']}"
-                     + (" · ⚠️ договорные" if t["risky"] else ""), route="tt")
+                     + (" · ⚠️ договорные" if t["risky"] else "")
+                     + (f"\n🧠 учтено своё обучение {k}-го сета" if self.learn.w.get(f"next@{k}") or self.learn.w.get(f"set@{k}")
+                        else ""), route="tt")
 
     def send(self, t, kind, text, key, top="", short=False, quiet=False):
         if time.time() - self.cool.get(key, 0) < COOLDOWN:
@@ -2891,15 +3212,19 @@ class TTScanner:
         _, wb, raw = fut[nxt]
         so = t["sets_odds"].get(nxt)
         mk = (1 / so[0]) / (1 / so[0] + 1 / so[1]) if so else None
-        q = self.learn.combine("next", raw, mk, TTLearn.ctx(t)) if self.learn.w.get("next") else wb
+        q = self.learn.combine("next", raw, mk, TTLearn.ctx(t), stage=nxt) if self.learn.w.get("next") else wb
         self.learn.log(t, nxt * 10 + phase, "next", raw, mk, q)
+        try:
+            self.fire_next(t, nxt, self.learn.calib("set", q, stage=nxt), so)
+        except Exception as e:
+            LOG.append(f"⚠️ 🔥 следующий сет: {e} {err_where(e)}")
         if phase != 2 or not self.learn.w.get("next"):
             return            # пока учимся — молча
         tr = self.track.get(t["id"])
         sent = (tr or {}).get("sets", {}).get(nxt)
         if sent is None:
             return
-        q = self.learn.calib("set", q)
+        q = self.learn.calib("set", q, stage=nxt)
         if abs(q - sent) < TT_LATE_SHIFT and (q >= 0.5) == (sent >= 0.5):
             return
         cand = (f"{nxt}-й сет — {t['t1'] if q >= 0.5 else t['t2']}", max(q, 1 - q), 2,
@@ -2923,7 +3248,7 @@ class TTScanner:
         so = t["sets_odds"].get(t["cur_no"])
         mk = (1 / so[0]) / (1 / so[0] + 1 / so[1]) if so else None
         pm = tt_set_prob(*t["cur"], self.set_adjust(t, pr["point"])[2])     # своя модель, без рынка
-        pr["set"] = self.learn.combine("set", pm, mk, TTLearn.ctx(t))
+        pr["set"] = self.learn.combine("set", pm, mk, TTLearn.ctx(t), stage=t["cur_no"])
         mkm = (1 / t["p1"]) / (1 / t["p1"] + 1 / t["p2"]) if t["p1"] and t["p2"] else None
         self.learn.log(t, t["cur_no"], "set", pm, mk, pr["set"])
         self.learn.log(t, t["cur_no"], "match", pr["match_raw"], mkm, pr["match"])
@@ -2950,7 +3275,7 @@ class TTScanner:
                     continue
                 plmap[k] = pl       # все сеты вперёд: у каждого свой выбор (на дальние кэфа ещё нет — «брать от»)
                 so = t["sets_odds"].get(k)
-                w0, w = w, self.learn.calib("set", w)
+                w0, w = w, self.learn.calib("set", w, stage=k)
                 f1 = w >= 0.5
                 fav = (f"{k}-й сет — {t['t1'] if f1 else t['t2']}", max(w, 1 - w), 2,
                        ("set", k, 1 if f1 else 2), (so[0] if f1 else so[1]) if so else None, w0 if f1 else 1 - w0)
@@ -3411,62 +3736,92 @@ class TTScanner:
         return f"🧮 Итог {key[1]}-й сет — {nm} {pct(d['p'])}: " + " · ".join(bits) + hist
 
     def live_settot(self, t):
-        """🔥 Тотал очков в сете, который уже идёт: один прогноз на сет, пока счёт в сете от 3 до 14 очков.
-        Линия и кэф — Фонбета, если он даёт тотал сета; иначе обычная линия 18.5. Итог сверяется после сета."""
+        """🔥 Тотал очков в каждом сете. Две точки на сет: в начале (до 4 очков) и по ходу (8–14 очков, никто
+        ещё не набрал 10). Обе пишутся в базу для обучения; в чат — одна, первая уверенная (от 60%, кэф от 1.45).
+        Линия и кэф — Фонбета, если он даёт тотал сета; иначе обычная 18.5."""
         if not TT_SETTOT or not t.get("started") or t.get("fin"):
             return
         a, b = t["cur"]
-        if not (3 <= a + b <= 14) or max(a, b) >= 10:
+        if max(a, b) >= 10:
             return
-        sent = self.__dict__.setdefault("settot", {})
+        phase = 0 if a + b <= 4 else 1 if 8 <= a + b <= 14 else None
+        if phase is None:
+            return
+        book = self.__dict__.setdefault("settot", {})
         key = (t["id"], t["cur_no"])
-        if key in sent:
+        rec = book.setdefault(key, {"ph": {}, "sent": None})
+        if phase in rec["ph"]:
             return
+        if len(book) > 3000:
+            for x in list(book)[:1000]:
+                book.pop(x, None)
         pr = t.get("pr") or {}
         if pr.get("point") is None:
             return
-        p = self.set_adjust(t, pr["point"])[2]
-        st = t.get("set_tot")
-        line, oo, ou = st if st else (TT_SETTOT_LINE, None, None)
-        po = tt_set_total_over(a, b, p, line)
+        p_mod = self.set_adjust(t, pr["point"])[2]
+        st = AUTO.get("settot") or {}
+        so = t["sets_odds"].get(t["cur_no"])
+        dm = tt_point_p((1 / so[0]) / (1 / so[0] + 1 / so[1]), a, b) - 0.5 if so else None
+        if st.get("ok"):
+            done = t.get("done") or []
+            pt = sum(done[-1]) if done else None
+            cat = 0 if pt is None else 1 if pt >= 20 else 2 if pt <= 15 else 0
+            d = _settot_d(dm, p_mod - 0.5, cat, st, league_family(league_key(t.get("league"))) or league_key(t.get("league")))
+        elif dm is not None and st.get("dflt", "mkt") == "mkt":
+            d = dm                      # пока без обучения — перевес как в кэфе Фонбета (он точнее нашей модели)
+        else:
+            d = p_mod - 0.5
+        tot = t.get("set_tot")
+        line, oo, ou = tot if tot else (TT_SETTOT_LINE, None, None)
+        po = tt_set_total_over(a, b, 0.5 + d, line)
+        if st.get("cal"):
+            ca, cb = st["cal"]
+            po = sigm(ca + cb * logit(po))
         side, ps, odd = ("ТБ", po, oo) if po >= 0.5 else ("ТМ", 1 - po, ou)
-        sent[key] = [side, line, ps, odd, None]
-        if len(sent) > 3000:
-            for x in list(sent)[:1000]:
-                sent.pop(x, None)
-        if ps < TT_SETTOT_MIN or (odd and odd < TT_FIRE_ODD):
-            sent[key][4] = "тихо"            # слабый или кэф мал — только в базу, итог тоже молча
+        rec["ph"][phase] = (side, line, ps, odd, a, b, po)
+        if rec["sent"] is not None or ps < TT_SETTOT_MIN or (odd and odd < TT_FIRE_ODD):
             return
+        rec["sent"] = phase
         oddtxt = f" @ {odd}" if odd else f" · брать от {max(TT_FIRE_ODD, round(1 / ps + 0.05, 2)):.2f}"
-        self.tg.send(f"🔥 {t['cur_no']}-й сет · ТОТАЛ ОЧКОВ {side} {line:g}{oddtxt} ({pct(ps)}) · 🧪 проба\n"
+        tag = f"🧠 обучен на {st['n']} сетах" if st.get("ok") else "🧪 проба"
+        self.tg.send(f"🔥 {t['cur_no']}-й сет · ТОТАЛ ОЧКОВ {side} {line:g}{oddtxt} ({pct(ps)}) · {tag}\n"
                      f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, в сете {a}:{b}\n{t['league']}"
                      + (" · ⚠️ договорные" if t["risky"] else ""), route="tt")
 
     def settot_result(self, t, i, a, b):
-        st = self.__dict__.get("settot", {}).pop((t["id"], i), None)
-        if not st:
+        rec = self.__dict__.get("settot", {}).pop((t["id"], i), None)
+        if not rec or not rec["ph"]:
             return
-        side, line, ps, odd, quiet = st
         tot = a + b
-        ok = tot > line if side == "ТБ" else tot < line
         try:
             self.db.execute("CREATE TABLE IF NOT EXISTS settot_log(ts REAL, id INT, setno INT, side TEXT, line REAL, "
                             "p REAL, odd REAL, sent INT, ok INT)")
-            self.db.execute("INSERT INTO settot_log VALUES(?,?,?,?,?,?,?,?,?)",
-                            (time.time(), t["id"], i, side, line, ps, odd, int(not quiet), int(ok)))
+            for col in ("phase INT", "a INT", "b INT", "pover REAL", "yo INT"):
+                try:
+                    self.db.execute(f"ALTER TABLE settot_log ADD COLUMN {col}")
+                except sqlite3.Error:
+                    pass
+            for ph, (side, line, ps, odd, a0, b0, po) in rec["ph"].items():
+                ok = tot > line if side == "ТБ" else tot < line
+                self.db.execute("INSERT INTO settot_log(ts, id, setno, side, line, p, odd, sent, ok, phase, a, b, pover, yo) "
+                                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (time.time(), t["id"], i, side, line, ps, odd, int(rec["sent"] == ph), int(ok),
+                                 ph, a0, b0, po, int(tot > line)))
             rows = self.db.execute("SELECT odd, ok FROM settot_log WHERE sent = 1 AND ts >= ?",
                                    (time.time() - 7 * 86400,)).fetchall()
             allr = self.db.execute("SELECT ok FROM settot_log WHERE ts >= ?", (time.time() - 7 * 86400,)).fetchall()
         except sqlite3.Error:
             rows, allr = [], []
-        if quiet:
+        if rec["sent"] is None:
             return
+        side, line, ps, odd = rec["ph"][rec["sent"]][:4]
+        ok = tot > line if side == "ТБ" else tot < line
         wo = [(o, y) for o, y in rows if o]
         roi = sum((o - 1) if y else -1 for o, y in wo) / len(wo) if wo else None
         n_ok = sum(y for _, y in rows)
         self.tg.send(f"{'✅' if ok else '❌'} 🔥 {i}-й сет · ТОТАЛ {side} {line:g} · {'ЗАШЛО' if ok else 'НЕ ЗАШЛО'}: "
                      f"сет {a}:{b} = {tot} очк.\n🏓 {t['t1']} – {t['t2']}\n"
-                     f"Тотал сета за 7 дней: {n_ok} из {len(rows)} ({n_ok / len(rows):.0%})"
+                     + (f"Тотал сета за 7 дней: {n_ok} из {len(rows)} ({n_ok / len(rows):.0%})" if rows else "")
                      + (f" · ROI {roi:+.0%}" if roi is not None else "")
                      + (f" · все прогнозы (и молчаливые): {sum(x[0] for x in allr)} из {len(allr)}" if allr else ""),
                      route="tt")
@@ -4443,6 +4798,15 @@ def auto_tune(tt):
         notes.append("🔄 «наоборот» (наш выбор там проигрывает, противоположный в плюсе): "
                      + (", ".join(f"{k}-й сет · {g} ({v[0]:+.0%} на {v[1]})" for (k, g), v in sorted(flips.items())) or "нет"))
     AUTO["flip"] = flips
+    try:
+        had, prev_ok = "settot" in AUTO, bool((AUTO.get("settot") or {}).get("ok"))
+        st = settot_fit(db)
+        settot_live_cal(db, st)
+        AUTO["settot"] = st
+        if had and bool(st.get("ok")) != prev_ok and st["n"] >= SETTOT_MIN:
+            notes.append(f"тотал очков сета: обучение {'включено' if st.get('ok') else 'выключено'} ({st['n']} сетов)")
+    except Exception as e:
+        LOG.append(f"⚠️ обучение тотала сета: {e} {err_where(e)}")
     # страховка: итог против рынка на последних 600 проверенных прогнозах сета
     try:
         r = db.execute("SELECT pk, pf, y FROM tt_pred WHERE kind IN ('set','next') AND y IS NOT NULL AND pk IS NOT NULL "
@@ -4520,6 +4884,10 @@ def auto_report(tt):
             + [f"{k} {v[0]:+.0%} ({v[1]})" for k, v in sorted(AUTO.get("bad_lg", {}).items())]))
     if AUTO.get("flip"):
         out.append("🔄 Наоборот: " + ", ".join(f"{k}-й сет · {g} {v[0]:+.0%} ({v[1]})" for (k, g), v in sorted(AUTO["flip"].items())))
+    sr = tt.learn.stage_report() if hasattr(tt.learn, "stage_report") else ""
+    if sr:
+        out.append(sr)
+    out.append(settot_report())
     out.append("Сам поменял: " + ("; ".join(AUTO["notes"][-4:]) if AUTO["notes"] else "пока ничего — всё в норме"))
     return "\n".join(out)
 
