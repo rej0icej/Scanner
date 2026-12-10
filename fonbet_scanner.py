@@ -2434,7 +2434,8 @@ class TTScanner:
             early = len(key) == 4 and key[1] == t["cur_no"] and sum(t["cur"]) <= 6
             ahead = len(key) == 3 and key[1] == t["cur_no"] + 1
             if early or ahead:
-                x = tt_strict(decide([c], t["risky"], self.db), league_key(t.get("league")), self.db)
+                x = tt_strict(tt_flip(t, decide([c], t["risky"], self.db), league_key(t.get("league"))),
+                              league_key(t.get("league")), self.db)
                 d = best.get(key[1])
                 if x and x["p"] >= TT_FIRE_MIN and (d is None or (x.get("odd") and not d.get("odd"))):
                     best[key[1]] = x
@@ -2930,6 +2931,7 @@ class TTScanner:
                 decs = [x for x in (decide([c], t["risky"], self.db) for c in cands) if x and x["p"] >= COIN]
                 lg = league_key(t.get("league"))
                 finals = []
+                decs = [tt_flip(t, d, lg) for d in decs]
                 for d in decs:
                     d["lg"] = lg
                     lad_gate(self.db, d, t["done"], lg)
@@ -4119,6 +4121,7 @@ AUTO = {"coin": None, "market_only": False, "notes": [], "ts": 0, "rep_ts": 0, "
 AUTO_EVERY, AUTO_REPORT = 3600, 6 * 3600
 
 
+FLIP_ON, FLIP_MIN = True, 150   # 🔄 ставить наоборот — только где это доказано на 150+ сетах
 GUARD_SOFT, GUARD_HARD = 2, 3   # 🛡 после стольких ❌ подряд — отбор строже
 TT_STRICT = True   # ставки по сетам: 🟡/🟢 только там, где номер сета и лига не в уверенном минусе
 
@@ -4163,13 +4166,46 @@ def guard_line(db):
             f"ставки (шанс от {pmin:.0%}, кэф выше справедливого на {evmin:.0f}%+). Первый ✅ снимет режим.")
 
 
+def tt_flip(t, d, lg):
+    """🔄 Если по базе наш выбор в этом сете и лиге проигрывает, а противоположная сторона в плюсе —
+    ставка разворачивается: вместо П1 — П2 и наоборот. Только там, где автопилот это доказал."""
+    if not FLIP_ON or not d or d["key"][0] != "set":
+        return d
+    k = d["key"][1]
+    fam = league_family(lg) or lg
+    fls = AUTO.get("flip", {})
+    if (k, fam) in AUTO.get("flip_seen", set()):
+        fl = fls.get((k, fam))              # по своей лиге данных хватает — решает только она
+    else:
+        fl = fls.get((k, "все лиги"))
+    if not fl:
+        return d
+    side = 2 if d["key"][2] == 1 else 1
+    so = t["sets_odds"].get(k)
+    odd = so[side - 1] if so else None
+    nm = t["t1"] if side == 1 else t["t2"]
+    nd = dict(d)
+    nd["key"] = ("set", k, side) + tuple(d["key"][3:])
+    nd["label"] = f"🔄 {k}-й сет{' (идёт)' if len(d['key']) > 3 else ''} — {nm}"
+    nd["p"], nd["odd"] = 1 - d["p"], odd
+    nd["ev"] = ((1 - d["p"]) * odd - 1) * 100 if odd else None
+    if odd and odd < odd_min(nd["key"]):
+        nd["lvl"], nd["why"] = "ПРОПУСК", f"🔄 наоборот, но кэф {odd} ниже {odd_min(nd['key']):.2f}"
+    else:
+        nd["lvl"] = "ОСТОРОЖНО"
+        nd["why"] = (f"🔄 НАОБОРОТ: тут наш выбор по базе проигрывает, а ставка на соперника в плюсе "
+                     f"({fl[0]:+.0%} на {fl[1]} сетах)")
+    return nd
+
+
 def tt_strict(d, lg, db=None):
     """Строгий отбор ставки на сет: номер сета или лига уверенно в минусе по базе → ⚫ с объяснением."""
     if not TT_STRICT or not d or d["key"][0] != "set" or d["lvl"] == "ПРОПУСК":
         return d
-    bs = AUTO.get("bad_sets", {}).get(d["key"][1])
+    flipped = d["label"].startswith("🔄")       # «наоборот» доказан отдельно — минус нашего выбора его не глушит
+    bs = None if flipped else AUTO.get("bad_sets", {}).get(d["key"][1])
     fam = league_family(lg) or lg
-    bl = AUTO.get("bad_lg", {}).get(fam)
+    bl = None if flipped else AUTO.get("bad_lg", {}).get(fam)
     if bs:
         d["lvl"], d["why"] = "ПРОПУСК", f"{d['key'][1]}-й сет по базе в минусе ({bs[0]:+.0%} на {bs[1]} ст.)"
     elif bl:
@@ -4241,6 +4277,37 @@ def auto_tune(tt):
         if set(bad_l) != set(AUTO.get("bad_lg", {})):
             notes.append("лиги в минусе — только ⚫: " + (", ".join(f"{k} ({v[0]:+.0%} на {v[1]})" for k, v in sorted(bad_l.items())) or "нет"))
     AUTO["bad_sets"], AUTO["bad_lg"] = bad_s, bad_l
+    # 🔄 «наоборот»: где наш выбор на сет проигрывает, а противоположная сторона по кэфу Фонбета в плюсе
+    flips = {}
+    try:
+        seg = {}
+        for lg, seq, k, pf, pk in db.execute(
+                "SELECT h.league, h.seq, p.stage, p.pf, p.pk FROM tt_hist h JOIN tt_pred p ON p.id = h.id AND p.kind = 'set' "
+                "WHERE p.pf IS NOT NULL AND p.pk > 0.05 AND p.pk < 0.95 ORDER BY h.ts DESC LIMIT 20000").fetchall():
+            k = int(k)
+            if not seq or len(seq) < k or abs(pf - 0.5) < 0.03:
+                continue
+            ours = "1" if pf >= 0.5 else "2"
+            q_other = (1 - pk) if ours == "1" else pk          # шанс Фонбета на противоположную сторону
+            odd_o = 1 / (q_other * COMBO_MARGIN)
+            r_o = (odd_o - 1) if seq[k - 1] != ours else -1.0
+            fam = league_family(league_key(lg)) or league_key(lg)
+            for g in ((k, fam), (k, "все лиги")):
+                seg.setdefault(g, []).append(r_o)
+        AUTO["flip_seen"] = {g for g, xs in seg.items() if len(xs) >= FLIP_MIN}
+        for g, xs in seg.items():
+            if len(xs) < FLIP_MIN:
+                continue
+            m = sum(xs) / len(xs)
+            se = (max(0.0, sum(x * x for x in xs) / len(xs) - m * m) / len(xs)) ** 0.5
+            if m - 2 * se > 0:
+                flips[g] = (m, len(xs))
+    except sqlite3.Error:
+        flips = AUTO.get("flip", {})
+    if FLIP_ON and set(flips) != set(AUTO.get("flip", {})):
+        notes.append("🔄 «наоборот» (наш выбор там проигрывает, противоположный в плюсе): "
+                     + (", ".join(f"{k}-й сет · {g} ({v[0]:+.0%} на {v[1]})" for (k, g), v in sorted(flips.items())) or "нет"))
+    AUTO["flip"] = flips
     # страховка: итог против рынка на последних 600 проверенных прогнозах сета
     try:
         r = db.execute("SELECT pk, pf, y FROM tt_pred WHERE kind IN ('set','next') AND y IS NOT NULL AND pk IS NOT NULL "
@@ -4316,6 +4383,8 @@ def auto_report(tt):
         out.append("Строгий отбор (только ⚫): " + ", ".join(
             [f"{k}-й сет {v[0]:+.0%} ({v[1]})" for k, v in sorted(AUTO.get("bad_sets", {}).items())]
             + [f"{k} {v[0]:+.0%} ({v[1]})" for k, v in sorted(AUTO.get("bad_lg", {}).items())]))
+    if AUTO.get("flip"):
+        out.append("🔄 Наоборот: " + ", ".join(f"{k}-й сет · {g} {v[0]:+.0%} ({v[1]})" for (k, g), v in sorted(AUTO["flip"].items())))
     out.append("Сам поменял: " + ("; ".join(AUTO["notes"][-4:]) if AUTO["notes"] else "пока ничего — всё в норме"))
     return "\n".join(out)
 
