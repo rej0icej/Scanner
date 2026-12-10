@@ -4183,7 +4183,14 @@ def auto_step(tt, tg):
     """Вызывается из главного цикла: раз в час подстройка, раз в 6 часов — отчёт в чат настольного тенниса."""
     if not tt or time.time() - AUTO["ts"] < AUTO_EVERY:
         return
+    first = AUTO["ts"] == 0
     notes = auto_tune(tt)
+    if first:
+        # после перезапуска/обновления: параметры просто восстанавливаются из базы — не шумим в чат,
+        # а отчёт придёт через 6 часов, а не сразу после каждого обновления
+        AUTO["notes"] = [x for x in AUTO["notes"] if "порог шанса" not in x]
+        AUTO["rep_ts"] = AUTO["rep_ts"] or time.time()
+        notes = [x for x in notes if "порог шанса" not in x]
     if notes:
         tg.send("🛠 АВТОПИЛОТ 🏓: " + "; ".join(notes), route="tt")
     if time.time() - AUTO["rep_ts"] >= AUTO_REPORT:
