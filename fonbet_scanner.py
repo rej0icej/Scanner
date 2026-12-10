@@ -6090,6 +6090,8 @@ def bot_answer(text, sc, tt):
             return "Настольный теннис выключен."
         auto_tune(tt)
         return auto_report(tt)
+    if q in ("комбо", "combo", "закономерности"):
+        return combo_report(tt.db if tt else None)
     if q in ("сеты", "по сетам", "номер сета", "setno"):
         return setno_report(tt.db if tt else None)
     if q in ("сравнение", "сравни", "compare", "спорт"):
@@ -6956,7 +6958,7 @@ def export_report():
     t.hist, t.learn = SetHistory(t.db), TTLearn(t.db)
     auto_tune(t)
     parts = [f"# Отчёт сканера · {datetime.now():%Y-%m-%d %H:%M}", "## Автопилот", auto_report(t),
-             "## Сеты по номеру", setno_report(t.db), "## Лесенки по ставкам", lad_report(t.db),
+             "## Сеты по номеру", setno_report(t.db), "## Комбо 2-го и 3-го сета", combo_report(t.db), "## Лесенки по ставкам", lad_report(t.db),
              "## Обучение", t.learn.stats(),
              "## Сравнение видов спорта", compare_report()]
     try:
@@ -6974,6 +6976,111 @@ def autopilot_cli():
     t.hist, t.learn = SetHistory(t.db), TTLearn(t.db)
     auto_tune(t)
     print(auto_report(t))
+
+
+COMBO_MARGIN = 1.07   # примерная маржа Фонбета на сет: кэф ≈ 1 / (шанс × 1.07)
+
+
+def combo_report(db=None, sets=(2, 3), min_n=40):
+    """Закономерности 2-го и 3-го сета: по лигам (зал и все залы), ходу прошлых сетов и разнице очков
+    в прошлом сете — всё глазами фаворита Фонбета на этот сет. Сравнивает, как часто фаворит берёт сет,
+    с тем, что обещал его кэф. Комбо считается найденным, только если перевес держится на обеих половинах
+    истории (старой и свежей) и сильнее случайного (z ≥ 3.5: сочетаний сотни, слабее — бывает и случайно)."""
+    db = db or db_open("tt")
+    try:
+        rows = db.execute("SELECT h.league, h.seq, h.sets, p.stage, p.pk, h.ts FROM tt_hist h "
+                          "JOIN tt_pred p ON p.id = h.id AND p.kind = 'set' "
+                          "WHERE p.stage IN (%s) AND p.pk IS NOT NULL AND p.pk > 0.05 AND p.pk < 0.95 "
+                          "ORDER BY h.ts" % ",".join(str(k) for k in sets)).fetchall()
+    except sqlite3.Error as e:
+        return f"🧩 Комбо: нет данных ({e})"
+    if not rows:
+        return "🧩 Комбо 2-го и 3-го сета: в базе пока нет законченных матчей с кэфом на эти сеты."
+    groups = {}
+    half_ts = rows[len(rows) // 2][5]
+    for lg, seq, sc, k, pk, ts in rows:
+        k = int(k)
+        if not seq or len(seq) < k:
+            continue
+        fav = "1" if pk >= 0.5 else "2"
+        pf = pk if fav == "1" else 1 - pk
+        y = 1 if seq[k - 1] == fav else 0
+        prev = "".join("В" if c == fav else "П" for c in seq[:k - 1])
+        try:
+            a, b = (int(x) for x in sc.split()[k - 2].split("-"))
+            gap = abs(a - b)
+            close = "на балансе (≤2)" if gap <= 2 else ("разгром (≥6)" if gap >= 6 else "средний (3–5)")
+        except Exception:
+            close = None
+        fam = league_family(lg) or lg
+        keys = [("все лиги", prev, None), (fam, prev, None)]
+        if lg != fam:
+            keys.append((lg, prev, None))
+        if close:
+            keys += [("все лиги", prev, close), (fam, prev, close)]
+        for lgk, pv, cl in keys:
+            g = groups.setdefault((k, lgk, pv, cl), [0, 0, 0.0, 0.0, [0, 0, 0.0], [0, 0, 0.0]])
+            g[0] += 1
+            g[1] += y
+            g[2] += pf
+            g[3] += pf * (1 - pf)
+            half = g[4] if ts < half_ts else g[5]
+            half[0] += 1
+            half[1] += y
+            half[2] += pf
+
+    def roi(n, w, pf_sum, side):
+        # ROI ставки на фаворита (side=1) или андердога (side=0) по примерному кэфу Фонбета
+        pf = pf_sum / n
+        if side:
+            odd = 1 / (pf * COMBO_MARGIN)
+            return (w * odd - n) / n, odd
+        odd = 1 / ((1 - pf) * COMBO_MARGIN)
+        return ((n - w) * odd - n) / n, odd
+
+    found, watch, seen = [], [], set()
+    for (k, lgk, pv, cl), (n, w, pfs, var, h1, h2) in sorted(groups.items(), key=lambda x: "(все залы)" not in x[0][1]):
+        if n < min_n or var <= 0 or (k, pv, cl, n, w) in seen:
+            continue   # зал, в котором все матчи лиги, — дубль строки «все залы»
+        seen.add((k, pv, cl, n, w))
+        diff = w - pfs
+        z = diff / var ** 0.5
+        d1 = h1[1] - h1[2] if h1[0] else 0
+        d2 = h2[1] - h2[2] if h2[0] else 0
+        both = h1[0] >= 15 and h2[0] >= 15 and d1 * diff > 0 and d2 * diff > 0
+        side = 1 if diff > 0 else 0
+        r, odd = roi(n, w, pfs, side)
+        who = "фаворит" if side else "андердог"
+        name = f"{k}-й сет · {lgk} · до этого фаворит: {pv or '—'}" + (f" · прошлый сет {cl}" if cl else "")
+        line = (f"{name}\n   {n} матч., фаворит взял {w / n:.0%} при обещанных кэфом {pfs / n:.0%} → "
+                f"выгоднее {who} @ ~{odd:.2f}, ROI ≈ {r:+.0%} · z {z:+.1f}"
+                + (" · держится на старой и свежей половине" if both else " · на половинах не держится"))
+        (found if abs(z) >= 3.5 and both and r > 0 else watch).append((abs(z), r, line))
+    found.sort(reverse=True)
+    watch.sort(reverse=True)
+    out = [f"🧩 КОМБО 2-го и 3-го сета · {len(rows)} сетов с кэфом Фонбета",
+           "Всё глазами фаворита Фонбета на этот сет: В — фаворит взял прошлый сет, П — проиграл. "
+           "Кэф оценён по шансу Фонбета с маржой ~7%."]
+    for k in sets:
+        base = groups.get((k, "все лиги", None, None))
+        tot = [g for kk, g in groups.items() if kk[0] == k and kk[1] == "все лиги" and kk[3] is None]
+        n = sum(g[0] for g in tot)
+        if n:
+            w = sum(g[1] for g in tot)
+            pfs = sum(g[2] for g in tot)
+            out.append(f"{k}-й сет в целом: {n} матч., фаворит взял {w / n:.0%}, кэф обещал {pfs / n:.0%}")
+    out.append("")
+    if found:
+        out.append("✅ Найдено (сильнее случайности и держится во времени):")
+        out += [x[2] for x in found[:8]]
+    else:
+        out.append("✅ Надёжных комбо пока нет: ни одно сочетание не обыгрывает кэф стабильно на обеих половинах истории.")
+    out.append("")
+    out.append("👀 Сильнее всего отклоняются (пока не доказано — может быть случайностью):")
+    out += [x[2] for x in watch[:8]] or ["   — данных мало"]
+    out.append(f"\nКомбо проверяется, когда у сочетания от {min_n} матчей. Сочетаний много, поэтому часть "
+               "отклонений всегда случайна — верим только отмеченным ✅.")
+    return "\n".join(out)
 
 
 def setno_report(db=None):
@@ -7243,7 +7350,7 @@ if __name__ == "__main__":
         BOARD = False
         C = {k: "" for k in C}
     try:
-        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "setno": lambda: print(setno_report()), "autopilot": autopilot_cli, "export": export_report, "tg": tg_check, "compare": lambda: print(compare_report()), "ladders": lambda: print(SetHistory(db_open("tt")).ladder_report() + "\n\n" + lad_report(db_open("tt"))),
+        {"test": test, "report": report, "setup": setup, "hl": hl_probe, "hl2": hl_probe2, "dump": dump, "tt": dump_tt, "cyber": dump_cyber, "sets": sets_report, "setno": lambda: print(setno_report()), "combo": lambda: print(combo_report()), "autopilot": autopilot_cli, "export": export_report, "tg": tg_check, "compare": lambda: print(compare_report()), "ladders": lambda: print(SetHistory(db_open("tt")).ladder_report() + "\n\n" + lad_report(db_open("tt"))),
          "learn": learn_report, "clean": clean_db, "tgapi": tg_api_cmd, "net": net_check, "api": api_check, "daily": daily_cmd}.get(cmd, run)()
     except KeyboardInterrupt:
         print("\nВыход.")
