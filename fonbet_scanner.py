@@ -2434,7 +2434,7 @@ class TTScanner:
             early = len(key) == 4 and key[1] == t["cur_no"] and sum(t["cur"]) <= 6
             ahead = len(key) == 3 and key[1] == t["cur_no"] + 1
             if early or ahead:
-                x = decide([c], t["risky"], self.db)
+                x = tt_strict(decide([c], t["risky"], self.db), league_key(t.get("league")))
                 d = best.get(key[1])
                 if x and x["p"] >= TT_FIRE_MIN and (d is None or (x.get("odd") and not d.get("odd"))):
                     best[key[1]] = x
@@ -2933,6 +2933,7 @@ class TTScanner:
                 for d in decs:
                     d["lg"] = lg
                     lad_gate(self.db, d, t["done"], lg)
+                    tt_strict(d, lg)
                     fr = self.final_row(t, d) if TT_FINAL_LADDER else None
                     if fr:
                         finals.append(fr)
@@ -4115,6 +4116,23 @@ AUTO = {"coin": None, "market_only": False, "notes": [], "ts": 0, "rep_ts": 0, "
 AUTO_EVERY, AUTO_REPORT = 3600, 6 * 3600
 
 
+TT_STRICT = True   # ставки по сетам: 🟡/🟢 только там, где номер сета и лига не в уверенном минусе
+
+
+def tt_strict(d, lg):
+    """Строгий отбор ставки на сет: номер сета или лига уверенно в минусе по базе → ⚫ с объяснением."""
+    if not TT_STRICT or not d or d["key"][0] != "set" or d["lvl"] == "ПРОПУСК":
+        return d
+    bs = AUTO.get("bad_sets", {}).get(d["key"][1])
+    fam = league_family(lg) or lg
+    bl = AUTO.get("bad_lg", {}).get(fam)
+    if bs:
+        d["lvl"], d["why"] = "ПРОПУСК", f"{d['key'][1]}-й сет по базе в минусе ({bs[0]:+.0%} на {bs[1]} ст.)"
+    elif bl:
+        d["lvl"], d["why"] = "ПРОПУСК", f"в лиге «{fam}» ставки на сеты в минусе ({bl[0]:+.0%} на {bl[1]} ст.)"
+    return d
+
+
 def auto_tune(tt):
     """Раз в час: сам проверяет свои прогнозы и подстраивает параметры — только по фактам из своей базы.
     1) порог «монетки»: с какого шанса ставки на сет на деле приносят больше (ROI с учётом погрешности);
@@ -4141,6 +4159,38 @@ def auto_tune(tt):
                      + (f" (там ROI {best[1][0]:+.0%} на {best[1][2]} ст.)" if best[1] else " (данных мало — по умолчанию)"))
         COIN = best[0]
     AUTO["coin"] = best
+    # строгий отбор: номера сетов и лиги, где ставки по сетам уверенно в минусе (даже с поправкой на удачу),
+    # больше не красим в 🟡/🟢 — только ⚫. Пересчитывается каждый час: выйдут в плюс — вернутся сами.
+    def _bad(groups, nmin):
+        out = {}
+        for g, xs in groups.items():
+            if len(xs) < nmin:
+                continue
+            m = sum(xs) / len(xs)
+            se = (max(0.0, sum(x * x for x in xs) / len(xs) - m * m) / len(xs)) ** 0.5
+            if m + se < 0:
+                out[g] = (m, len(xs))
+        return out
+    try:
+        bys = {}
+        for lb, o, ok in db.execute("SELECT label, odd, ok FROM dec_log WHERE odd IS NOT NULL AND label LIKE '%сет%' "
+                                    "AND label NOT LIKE '%тотал%' ORDER BY ts DESC LIMIT 4000").fetchall():
+            mm = re.match(r"\s*(\d)-й сет", lb or "")
+            if mm:
+                bys.setdefault(int(mm.group(1)), []).append((o - 1) if ok else -1.0)
+        byl = {}
+        for lg, o, ok in db.execute("SELECT lg, odd, ok FROM lad_dec WHERE odd IS NOT NULL AND ok IS NOT NULL "
+                                    "ORDER BY ts DESC LIMIT 6000").fetchall():
+            byl.setdefault(league_family(lg) or lg, []).append((o - 1) if ok else -1.0)
+        bad_s, bad_l = _bad(bys, 100), _bad(byl, 100)
+    except sqlite3.Error:
+        bad_s, bad_l = AUTO.get("bad_sets", {}), AUTO.get("bad_lg", {})
+    if TT_STRICT:
+        if set(bad_s) != set(AUTO.get("bad_sets", {})):
+            notes.append("сеты в минусе — только ⚫: " + (", ".join(f"{k}-й ({v[0]:+.0%} на {v[1]})" for k, v in sorted(bad_s.items())) or "нет"))
+        if set(bad_l) != set(AUTO.get("bad_lg", {})):
+            notes.append("лиги в минусе — только ⚫: " + (", ".join(f"{k} ({v[0]:+.0%} на {v[1]})" for k, v in sorted(bad_l.items())) or "нет"))
+    AUTO["bad_sets"], AUTO["bad_lg"] = bad_s, bad_l
     # страховка: итог против рынка на последних 600 проверенных прогнозах сета
     try:
         r = db.execute("SELECT pk, pf, y FROM tt_pred WHERE kind IN ('set','next') AND y IS NOT NULL AND pk IS NOT NULL "
@@ -4212,6 +4262,10 @@ def auto_report(tt):
             f"{'▶️ идущий' if k == 'сет идёт' else k[4:] + '-й'} {v[0]} ст. ROI {v[2]:+.0%}" for k, v in sets))
     if AUTO["feed_resets"]:
         out.append(f"Связь с Фонбетом восстанавливал сам: {AUTO['feed_resets']} раз")
+    if AUTO.get("bad_sets") or AUTO.get("bad_lg"):
+        out.append("Строгий отбор (только ⚫): " + ", ".join(
+            [f"{k}-й сет {v[0]:+.0%} ({v[1]})" for k, v in sorted(AUTO.get("bad_sets", {}).items())]
+            + [f"{k} {v[0]:+.0%} ({v[1]})" for k, v in sorted(AUTO.get("bad_lg", {}).items())]))
     out.append("Сам поменял: " + ("; ".join(AUTO["notes"][-4:]) if AUTO["notes"] else "пока ничего — всё в норме"))
     return "\n".join(out)
 
@@ -4225,9 +4279,9 @@ def auto_step(tt, tg):
     if first:
         # после перезапуска/обновления: параметры просто восстанавливаются из базы — не шумим в чат,
         # а отчёт придёт через 6 часов, а не сразу после каждого обновления
-        AUTO["notes"] = [x for x in AUTO["notes"] if "порог шанса" not in x]
+        AUTO["notes"] = [x for x in AUTO["notes"] if "порог шанса" not in x and "только ⚫" not in x]
         AUTO["rep_ts"] = AUTO["rep_ts"] or time.time()
-        notes = [x for x in notes if "порог шанса" not in x]
+        notes = [x for x in notes if "порог шанса" not in x and "только ⚫" not in x]
     if notes:
         tg.send("🛠 АВТОПИЛОТ 🏓: " + "; ".join(notes), route="tt")
     if time.time() - AUTO["rep_ts"] >= AUTO_REPORT:
