@@ -114,6 +114,7 @@ VALUE_MUTE_N, VALUE_MUTE_ROI = 40, -5   # VALUE-рынок в минусе (ROI 
 LEARN_L2 = 0.02           # осторожность обучения (тянет веса к «модель и рынок пополам»)
 TT_FIRE_ONLY = True      # в чат настольного тенниса — только 🔥 на 2-й и 3-й сет и их итоги; остальное считается молча
 FIRE_RE = re.compile(r"^(✅ |❌ )?🔥 \d-й сет")
+TT_FIRE_ODD = 1.45       # 🔥 только с кэфом от 1.45 (или пока кэфа нет — тогда «брать от»)
 TT_FIRE_MIN = 0.55       # 🔥-сообщение — с шансом от 55% (цвет покажет, стоит ли ставить)
 TT_FIRE_SETS = (2, 3)   # 🔥 по этим сетам — отдельное сообщение «кто выиграет сет»
 HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
@@ -2438,11 +2439,15 @@ class TTScanner:
             key = c[3]
             if key[0] != "set" or key[1] not in TT_FIRE_SETS or (t["id"], key[1]) in sent:
                 continue
+            if TT_STRICT and key[1] in AUTO.get("bad_sets", {}):
+                continue        # этот номер сета по базе уверенно в минусе — 🔥 по нему не шлём, пока не выправится
             early = len(key) == 4 and key[1] == t["cur_no"] and sum(t["cur"]) <= 6
             ahead = len(key) == 3 and key[1] == t["cur_no"] + 1
             if early or ahead:
                 x = tt_strict(decide([c], t["risky"], self.db), league_key(t.get("league")), self.db)
                 d = best.get(key[1])
+                if x and x.get("odd") and x["odd"] < TT_FIRE_ODD:
+                    continue        # кэф слишком маленький: даже 75% при 1.27 — это минус на дистанции
                 if x and (x["p"] >= TT_FIRE_MIN or x["label"].startswith("🔄")) and (d is None or (x.get("odd") and not d.get("odd"))):
                     best[key[1]] = x
         for k, d in sorted(best.items()):
