@@ -2434,7 +2434,7 @@ class TTScanner:
             early = len(key) == 4 and key[1] == t["cur_no"] and sum(t["cur"]) <= 6
             ahead = len(key) == 3 and key[1] == t["cur_no"] + 1
             if early or ahead:
-                x = tt_strict(decide([c], t["risky"], self.db), league_key(t.get("league")))
+                x = tt_strict(decide([c], t["risky"], self.db), league_key(t.get("league")), self.db)
                 d = best.get(key[1])
                 if x and x["p"] >= TT_FIRE_MIN and (d is None or (x.get("odd") and not d.get("odd"))):
                     best[key[1]] = x
@@ -2933,7 +2933,7 @@ class TTScanner:
                 for d in decs:
                     d["lg"] = lg
                     lad_gate(self.db, d, t["done"], lg)
-                    tt_strict(d, lg)
+                    tt_strict(d, lg, self.db)
                     fr = self.final_row(t, d) if TT_FINAL_LADDER else None
                     if fr:
                         finals.append(fr)
@@ -3040,6 +3040,9 @@ class TTScanner:
                 sline, sgo = streak_state(self.db, not TT_TOTAL_CHAT)
                 if sline:
                     text += "\n" + sline + ("\n📈 СИГНАЛ: по базе после такой серии решения заходят чаще" if sgo else "")
+                gl = guard_line(self.db) if TT_STRICT else ""
+                if gl:
+                    text += "\n" + gl
                 short = True
                 act = [d for d in decs if d["lvl"] != "ПРОПУСК"]
                 if act:
@@ -4116,10 +4119,51 @@ AUTO = {"coin": None, "market_only": False, "notes": [], "ts": 0, "rep_ts": 0, "
 AUTO_EVERY, AUTO_REPORT = 3600, 6 * 3600
 
 
+GUARD_SOFT, GUARD_HARD = 2, 3   # 🛡 после стольких ❌ подряд — отбор строже
 TT_STRICT = True   # ставки по сетам: 🟡/🟢 только там, где номер сета и лига не в уверенном минусе
 
 
-def tt_strict(d, lg):
+_GUARD = {}
+
+
+def loss_guard(db):
+    """Режим осторожности после серии ❌ (ставки по сетам, без тотала):
+    0 — обычный; 2+ ❌ подряд — только сильные ставки; 3+ ❌ — только самые сильные. Первый ✅ снимает режим.
+    Возвращает (уровень, ❌ подряд, мин. шанс, мин. выгода %)."""
+    hit = _GUARD.get(id(db))
+    if hit and time.time() - hit[0] < 20:
+        return hit[1]
+    try:
+        rows = db.execute("SELECT lvl, label, ok FROM dec_log WHERE ts >= ? ORDER BY ts DESC LIMIT 50",
+                          (time.time() - 2 * 86400,)).fetchall()
+    except sqlite3.Error:
+        rows = []
+    run = 0
+    for lvl, lb, ok in rows:
+        if lvl == "ПРОПУСК" or "тотал" in (lb or "").lower():
+            continue
+        if ok:
+            break
+        run += 1
+    if run >= GUARD_HARD:
+        res = (2, run, max(0.65, COIN + 0.05), 5.0)
+    elif run >= GUARD_SOFT:
+        res = (1, run, COIN + 0.03, 3.0)
+    else:
+        res = (0, run, 0.0, -100.0)
+    _GUARD[id(db)] = (time.time(), res)
+    return res
+
+
+def guard_line(db):
+    g, run, pmin, evmin = loss_guard(db)
+    if not g:
+        return ""
+    return (f"🛡 Режим осторожности: {run} ❌ подряд — {'беру только самые сильные' if g == 2 else 'отсеиваю слабые'} "
+            f"ставки (шанс от {pmin:.0%}, кэф выше справедливого на {evmin:.0f}%+). Первый ✅ снимет режим.")
+
+
+def tt_strict(d, lg, db=None):
     """Строгий отбор ставки на сет: номер сета или лига уверенно в минусе по базе → ⚫ с объяснением."""
     if not TT_STRICT or not d or d["key"][0] != "set" or d["lvl"] == "ПРОПУСК":
         return d
@@ -4130,6 +4174,12 @@ def tt_strict(d, lg):
         d["lvl"], d["why"] = "ПРОПУСК", f"{d['key'][1]}-й сет по базе в минусе ({bs[0]:+.0%} на {bs[1]} ст.)"
     elif bl:
         d["lvl"], d["why"] = "ПРОПУСК", f"в лиге «{fam}» ставки на сеты в минусе ({bl[0]:+.0%} на {bl[1]} ст.)"
+    elif db is not None:
+        g, run, pmin, evmin = loss_guard(db)
+        ev = d.get("ev")
+        if g and (d["p"] < pmin or ev is None or ev < evmin):
+            d["lvl"], d["why"] = "ПРОПУСК", (f"🛡 после {run} ❌ подряд беру только сильные: нужен шанс от {pmin:.0%} "
+                                              f"и кэф выше справедливого на {evmin:.0f}%+")
     return d
 
 
