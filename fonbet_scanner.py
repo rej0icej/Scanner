@@ -301,6 +301,36 @@ class _Log(deque):
 
 LOG = _Log(maxlen=8)      # последние события для табло
 TG_REF = []               # Telegram для строки статуса на табло
+MAINQ = queue.Queue()      # команды бота → главный поток (базы открыты там; из другого потока sqlite не пускает)
+
+
+def main_call(fn, timeout=180):
+    """Выполнить fn в главном потоке и дождаться результата (для ответов бота)."""
+    if threading.current_thread() is threading.main_thread():
+        return fn()
+    box, ev = {}, threading.Event()
+    MAINQ.put((fn, box, ev))
+    if not ev.wait(timeout):
+        return "⏳ Сканер сейчас занят — повторите команду через минуту."
+    if "err" in box:
+        raise box["err"]
+    return box.get("res")
+
+
+def main_jobs():
+    """Главный цикл: выполнить накопившиеся команды бота."""
+    while True:
+        try:
+            fn, box, ev = MAINQ.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            box["res"] = fn()
+        except Exception as e:
+            box["err"] = e
+        ev.set()
+
+
 OTHERS = []               # хоккей / большой теннис — для табло и ответов бота
 
 
@@ -1621,7 +1651,7 @@ def settot_rows(db, limit=12000):
                           "ON p.id = h.id AND p.kind = 'set' WHERE p.pk IS NOT NULL AND p.pm IS NOT NULL "
                           "AND p.stage BETWEEN 1 AND 7 ORDER BY h.ts DESC LIMIT ?", (limit,)).fetchall()[::-1]
     except sqlite3.Error:
-        return []
+        return None
     out = []
     for lg, sets, k, pk, pm in rows:
         sc, k = (sets or "").split(), int(k)
@@ -1680,6 +1710,8 @@ def settot_fit(db):
     сколько верить рынку, а сколько своей модели, и как влияет прошлый сет («больше-меньше» или разгром).
     Включается, только если на свежих сетах, которых обучение не видело, точнее, чем без обучения."""
     rows = settot_rows(db)
+    if rows is None:
+        return None                     # базу не прочитать — оставляем прошлое обучение
     n = len(rows)
     info = {"n": n, "ok": False, "ts": time.time()}
     if n < SETTOT_MIN:
@@ -2550,6 +2582,7 @@ class TTLearn:
         """Своё обучение для 2-го и 3-го сета: веса стартуют с общих и тянутся к ним, но подстраиваются под
         именно этот сет. Включаются, только если на свежих прогнозах, которых обучение не видело, точнее общих."""
         info = {}
+        self.mkt_stage = set()
         for kind in ("set", "next"):
             base = self.w.get(kind)
             for st in STAGE_LEARN:
@@ -2567,15 +2600,20 @@ class TTLearn:
                 Y = [r[2] for r in rows]
                 cut = int(len(rows) * 0.75)
                 ws = self._gd(X[:cut], Y[:cut], base, base, STAGE_L2, 120)
-                br = lambda w: sum((sigm(sum(a * b for a, b in zip(w, x))) - y) ** 2
-                                   for x, y in zip(X[cut:], Y[cut:])) / (len(rows) - cut)
+                te = [i for i in range(cut, len(rows)) if rows[i][1] is not None]
+                if len(te) < 100:
+                    te = list(range(cut, len(rows)))       # сравниваем всех на одних и тех же прогнозах
+                br = lambda w: sum((sigm(sum(a * b for a, b in zip(w, X[i]))) - Y[i]) ** 2 for i in te) / len(te)
                 bp, bs = br(base), br(ws)
-                mk = [(r[1] - r[2]) ** 2 for r in rows[cut:] if r[1] is not None]
-                bm = sum(mk) / len(mk) if mk else None
+                mk = [(rows[i][1] - Y[i]) ** 2 for i in te if rows[i][1] is not None]
+                bm = sum(mk) / len(mk) if len(mk) == len(te) else None
                 use = bs < bp - 0.0002
-                if use:
+                mkt = bm is not None and bm < min(bp, bs) - 0.001
+                if mkt:
+                    self.mkt_stage.add(key)                # здесь Фонбет точнее нас — берём его оценку
+                elif use:
                     self.w[key] = self._gd(X, Y, base, base, STAGE_L2, 120)
-                info[key] = (len(rows), bp, bs, bm, use)
+                info[key] = (len(rows), bp, bs, bm, use, mkt)
         # калибровка каждого из этих сетов отдельно
         for st in STAGE_LEARN:
             tab = {}
@@ -2602,7 +2640,8 @@ class TTLearn:
                 else:
                     parts.append(f"{nm}: {v[0]} прогн., ошибка общая {v[1]:.3f} · своя {v[2]:.3f}"
                                  + (f" · рынок {v[3]:.3f}" if v[3] is not None else "")
-                                 + (" → свои веса ✅" if v[4] else " → общие (свои не точнее)"))
+                                 + (" → Фонбет точнее — беру его оценку" if len(v) > 5 and v[5]
+                                    else " → свои веса ✅" if v[4] else " → общие (свои не точнее)"))
             if parts:
                 out.append(f"{st}-й сет — " + "; ".join(parts))
         return ("🧠 Своё обучение 2-го и 3-го сета:\n  " + "\n  ".join(out)) if out else ""
@@ -2636,6 +2675,8 @@ class TTLearn:
     def combine(self, kind, pm, pk, ctx=(0.0, 0.0), stage=None):
         if AUTO.get("market_only") and pk is not None and kind in ("set", "next"):
             return pk                       # страховка автопилота: свой расчёт сейчас хуже рынка
+        if stage in STAGE_LEARN and pk is not None and f"{kind}@{stage}" in getattr(self, "mkt_stage", ()):
+            return pk                       # для этого сета рынок на деле точнее — опираемся на него
         w = (self.w.get(f"{kind}@{stage}") if stage in STAGE_LEARN else None) or self.w.get(kind)
         if not w:
             return pm if pk is None else BLEND * pm + (1 - BLEND) * pk
@@ -4719,8 +4760,10 @@ def auto_tune(tt):
     try:
         rows = db.execute("SELECT p, odd, ok FROM dec_log WHERE odd IS NOT NULL AND label LIKE '%сет%' "
                           "AND label NOT LIKE '%тотал%' ORDER BY ts DESC LIMIT 3000").fetchall()
-    except sqlite3.Error:
-        rows = []
+    except sqlite3.Error as e:
+        LOG.append(f"{datetime.now():%H:%M} ⚠️ автопилот не прочитал базу: {e}"[:120])
+        AUTO["ts"] = time.time()
+        return notes                     # базу не прочитать — ничего не меняем, оставляем как было
     best = (0.53, None)
     for c in (0.53, 0.55, 0.57, 0.60, 0.63):
         xs = [(o - 1) if ok else -1.0 for p_, o, ok in rows if p_ >= c]
@@ -4801,6 +4844,8 @@ def auto_tune(tt):
     try:
         had, prev_ok = "settot" in AUTO, bool((AUTO.get("settot") or {}).get("ok"))
         st = settot_fit(db)
+        if st is None:
+            raise RuntimeError("база недоступна")
         settot_live_cal(db, st)
         AUTO["settot"] = st
         if had and bool(st.get("ok")) != prev_ok and st["n"] >= SETTOT_MIN:
@@ -7179,11 +7224,12 @@ def run():
         print(f"Досье api-sports подключено: футбол — осталось {DOSSIER.left('football')}, хоккей — {DOSSIER.left('hockey')} запросов")
     print(f"{C['B']}Сканер Фонбета запущен. Обновление {'без перерыва' if INTERVAL == 0 else f'каждые {INTERVAL} с'}. Ctrl+C — выход.{C['x']}")
     tg.send("✅ Сканер запущен. Напишите мне «тт», «футбол» или имя игрока/команды — пришлю шансы.")
-    tg.listen(lambda text: bot_answer(text, sc, tt))
+    tg.listen(lambda text: main_call(lambda: bot_answer(text, sc, tt)))
     last_status, last_board, fails = 0, 0, 0
     last_clean, last_save = 0, time.time()
     while True:
         t0 = time.time()
+        main_jobs()
         try:
             d, full = feed.fetch()
             line.apply(d, full)
