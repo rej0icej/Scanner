@@ -112,6 +112,8 @@ LEARN_REPORT = 6 * 3600   # отчёт «📚 ОБУЧЕНИЕ» в Telegram р�
 VALUE_MUTE_N, VALUE_MUTE_ROI = 40, -5   # VALUE-рынок в минусе (ROI < −5% после 40 ставок) — молчит в Telegram,
                                         # но продолжает ставить «на бумаге»; вернётся, когда выйдет в плюс
 LEARN_L2 = 0.02           # осторожность обучения (тянет веса к «модель и рынок пополам»)
+TT_FIRE_ONLY = True      # в чат настольного тенниса — только 🔥 на 2-й и 3-й сет и их итоги; остальное считается молча
+FIRE_RE = re.compile(r"^(✅ |❌ )?🔥 \d-й сет")
 TT_FIRE_MIN = 0.55       # 🔥-сообщение — с шансом от 55% (цвет покажет, стоит ли ставить)
 TT_FIRE_SETS = (2, 3)   # 🔥 по этим сетам — отдельное сообщение «кто выиграет сет»
 HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
@@ -783,6 +785,11 @@ class TGRouter:
         return self.by_route.get(route, self.main)
 
     def send(self, text, route=None, chat=None):
+        if route == "tt" and chat is None and TT_FIRE_ONLY and not FIRE_RE.match(text or ""):
+            if not globals().get("BOARD", True):
+                first = next((x for x in text.splitlines() if x.strip()), "")[:60]
+                print(f"→ TG[tt] (тихо, только в базу) {first}", flush=True)
+            return
         b = self.bot(route)
         b.send(text, route, chat)
         if not globals().get("BOARD", True):      # на сервере — строка в журнал о каждой отправке
@@ -2434,8 +2441,7 @@ class TTScanner:
             early = len(key) == 4 and key[1] == t["cur_no"] and sum(t["cur"]) <= 6
             ahead = len(key) == 3 and key[1] == t["cur_no"] + 1
             if early or ahead:
-                x = tt_strict(tt_flip(t, decide([c], t["risky"], self.db), league_key(t.get("league"))),
-                              league_key(t.get("league")), self.db)
+                x = tt_strict(decide([c], t["risky"], self.db), league_key(t.get("league")), self.db)
                 d = best.get(key[1])
                 if x and (x["p"] >= TT_FIRE_MIN or x["label"].startswith("🔄")) and (d is None or (x.get("odd") and not d.get("odd"))):
                     best[key[1]] = x
@@ -2444,6 +2450,7 @@ class TTScanner:
 
     def _fire(self, t, k, d, sent):
         sent[(t["id"], k)] = time.time()
+        self.__dict__.setdefault("fire_pick", {})[(t["id"], k)] = (d["key"][2], d["p"], d.get("odd"), d["lvl"])
         if len(sent) > 3000:
             for x in sorted(sent, key=sent.get)[:1000]:
                 sent.pop(x, None)
@@ -3363,8 +3370,36 @@ class TTScanner:
                 + (" — мало" if st[0] < LAD_MIN else "")) if st else ""
         return f"🧮 Итог {key[1]}-й сет — {nm} {pct(d['p'])}: " + " · ".join(bits) + hist
 
+    def fire_result(self, t, i, a, b):
+        """✅/❌ по 🔥-прогнозу на этот сет — сразу после сета, плюс общий счёт 🔥."""
+        fp = self.__dict__.get("fire_pick", {}).pop((t["id"], i), None)
+        if not fp:
+            return
+        side, p, odd, lvl = fp
+        ok = (a > b) == (side == 1)
+        nm = t["t1"] if side == 1 else t["t2"]
+        try:
+            self.db.execute("CREATE TABLE IF NOT EXISTS fire_log(ts REAL, id INT, setno INT, lg TEXT, p REAL, odd REAL, lvl TEXT, ok INT)")
+            self.db.execute("INSERT INTO fire_log VALUES(?,?,?,?,?,?,?,?)",
+                            (time.time(), t["id"], i, t.get("league"), p, odd, lvl, int(ok)))
+            rows = self.db.execute("SELECT setno, odd, ok FROM fire_log WHERE ts >= ?", (time.time() - 7 * 86400,)).fetchall()
+        except sqlite3.Error:
+            rows = []
+        tot = ""
+        for k in (2, 3):
+            xs = [(o, y) for n, o, y in rows if n == k]
+            if xs:
+                wo = [(o, y) for o, y in xs if o]
+                r = sum((o - 1) if y else -1 for o, y in wo) / len(wo) if wo else None
+                tot += (f"\n{k}-й сет за 7 дней: {sum(y for _, y in xs)} из {len(xs)} ({sum(y for _, y in xs) / len(xs):.0%})"
+                        + (f" · ROI {r:+.0%}" if r is not None else ""))
+        self.tg.send(f"{'✅' if ok else '❌'} 🔥 {i}-й сет · {'ЗАШЛО' if ok else 'НЕ ЗАШЛО'}: {nm}"
+                     + (f" @ {odd}" if odd else "") + f" ({pct(p)}) · сет {a}:{b}\n"
+                     f"🏓 {t['t1']} – {t['t2']}" + tot, route="tt")
+
     def track_set(self, t, i, a, b):
         """Итог прогноза на сет: прошло или нет — сразу, как сет закончился."""
+        self.fire_result(t, i, a, b)
         tr = self.track.get(t["id"])
         if not tr:
             return
@@ -4189,9 +4224,7 @@ def tt_flip(t, d, lg):
     nd["label"] = f"🔄 {k}-й сет{' (идёт)' if len(d['key']) > 3 else ''} — {nm}"
     nd["p"], nd["odd"] = 1 - d["p"], odd
     nd["ev"] = ((1 - d["p"]) * odd - 1) * 100 if odd else None
-    if odd and odd < odd_min(nd["key"]):
-        nd["lvl"], nd["why"] = "ПРОПУСК", f"🔄 наоборот, но кэф {odd} ниже {odd_min(nd['key']):.2f}"
-    else:
+    if True:                                   # наоборот — при любом кэфе (хоть 3, хоть 5)
         nd["lvl"] = "ОСТОРОЖНО"
         nd["why"] = (f"🔄 НАОБОРОТ: тут наш выбор по базе проигрывает, а ставка на соперника в плюсе "
                      f"({fl[0]:+.0%} на {fl[1]} сетах)")
