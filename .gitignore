@@ -6,3 +6,6 @@ __pycache__/
 fonbet_dump.json
 state_*.pkl
 state_*.pkl.tmp
+*.db-wal
+*.db-shm
+*.db-journal
