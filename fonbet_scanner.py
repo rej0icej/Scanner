@@ -112,6 +112,7 @@ LEARN_REPORT = 6 * 3600   # отчёт «📚 ОБУЧЕНИЕ» в Telegram р�
 VALUE_MUTE_N, VALUE_MUTE_ROI = 40, -5   # VALUE-рынок в минусе (ROI < −5% после 40 ставок) — молчит в Telegram,
                                         # но продолжает ставить «на бумаге»; вернётся, когда выйдет в плюс
 LEARN_L2 = 0.02           # осторожность обучения (тянет веса к «модель и рынок пополам»)
+TT_FIRE_SETS = (2, 3)   # 🔥 по этим сетам — отдельное сообщение «кто выиграет сет»
 HOT = {"VALUE", "ВОЗМОЖЕН ПЕРЕЛОМ", "ХОД СЕТОВ", "ГОЛ НАЗРЕВАЕТ"}   # 🔥 — важное (остальное — для сведения)
 AHEAD_ONLY = True        # хоккей, большой теннис, футбол: только live, прогноз НАПЕРЁД (следующие периоды/сеты/тайм,
                          # исход и тотал) + итог по каждому прогнозу (✅/❌). Остальное — только в базу.
@@ -2418,6 +2419,27 @@ class TTScanner:
             st = "начало " + (datetime.fromtimestamp(t["start"]).strftime("%H:%M") if t.get("start") else "скоро")
         return f"🏓 {t['t1']} – {t['t2']} · {st}" + (" · ⚠️ договорные" if t["risky"] else "")
 
+    def fire_set(self, t, decs):
+        """🔥 Отдельное короткое сообщение: кто выиграет 2-й и 3-й сет — один раз на сет, до его начала."""
+        k = t["cur_no"] + 1
+        if k not in TT_FIRE_SETS or FORECASTS == "off":
+            return
+        sent = self.__dict__.setdefault("fired", {})
+        if (t["id"], k) in sent:
+            return
+        d = next((d for d in decs if d["key"][0] == "set" and d["key"][1] == k and len(d["key"]) == 3), None)
+        if not d:
+            return
+        sent[(t["id"], k)] = time.time()
+        if len(sent) > 3000:
+            for x in sorted(sent, key=sent.get)[:1000]:
+                sent.pop(x, None)
+        nm = t["t1"] if d["key"][2] == 1 else t["t2"]
+        odd = f" @ {d['odd']}" if d.get("odd") else odd_hint(d["p"], d["key"])
+        self.tg.send(f"🔥 {k}-й сет · ПОБЕДА: {nm}{odd} ({pct(d['p'])}) → {DEC_ICON[d['lvl']]}\n"
+                     f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}\n{t['league']}"
+                     + (" · ⚠️ договорные" if t["risky"] else ""), route="tt")
+
     def send(self, t, kind, text, key, top="", short=False, quiet=False):
         if time.time() - self.cool.get(key, 0) < COOLDOWN:
             return False
@@ -3009,6 +3031,7 @@ class TTScanner:
                     dec, extra = act[0], act[1:]
                 else:
                     extra = []
+            self.fire_set(t, decs)
             if self.send(t, "ПРОГНОЗ", text, (t["id"], "setfc", t["cur_no"], "hot" if hot else ""), top=dec_head(dec),
                          short=short, quiet=is_quiet(dec)) \
                     and TT_TG_KINDS is not None and "ПРОГНОЗ" in TT_TG_KINDS and FORECASTS != "off":
