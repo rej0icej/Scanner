@@ -114,6 +114,7 @@ VALUE_MUTE_N, VALUE_MUTE_ROI = 40, -5   # VALUE-рынок в минусе (ROI 
 LEARN_L2 = 0.02           # осторожность обучения (тянет веса к «модель и рынок пополам»)
 TT_FIRE_ONLY = True      # в чат настольного тенниса — только 🔥 на 2-й и 3-й сет и их итоги; остальное считается молча
 FIRE_RE = re.compile(r"^(✅ |❌ )?🔥 \d-й сет")
+TT_SETTOT, TT_SETTOT_LINE, TT_SETTOT_MIN = True, 18.5, 0.60   # 🔥 тотал очков идущего сета (проба)
 TT_FIRE_ODD = 1.45       # 🔥 только с кэфом от 1.45 (или пока кэфа нет — тогда «брать от»)
 TT_FIRE_MIN = 0.55       # 🔥-сообщение — с шансом от 55% (цвет покажет, стоит ли ставить)
 TT_FIRE_SETS = (2, 3)   # 🔥 по этим сетам — отдельное сообщение «кто выиграет сет»
@@ -1525,6 +1526,29 @@ def tt_set_prob(a, b, p):
     return f(a, b)
 
 
+def tt_set_total_over(a, b, p, line):
+    """Шанс, что в сете (до 11, разница 2) из счёта a:b будет очков больше line; p — шанс 1-го взять очко."""
+    q = 1 - p
+    memo = {}
+
+    def f(x, y):
+        tot = x + y
+        if (x >= 11 or y >= 11) and abs(x - y) >= 2:
+            return 1.0 if tot > line else 0.0
+        if x >= 10 and y >= 10 and x == y:
+            # «больше-меньше»: каждые 2 очка сет кончается с шансом p²+q², иначе снова ровно
+            end = p * p + q * q
+            # сет кончится на tot+2+2k очках; нужно tot+2+2k > line
+            k = 0
+            while tot + 2 + 2 * k <= line:
+                k += 1
+            return (1 - end) ** k
+        if (x, y) not in memo:
+            memo[(x, y)] = p * f(x + 1, y) + q * f(x, y + 1)
+        return memo[(x, y)]
+    return f(a, b)
+
+
 def tt_match_prob(sa, sb, cur_set_p, set_p, need=3):
     """Вероятность выиграть матч (до need сетов): текущий сет с вероятностью cur_set_p, дальше set_p."""
     memo = {}
@@ -1556,6 +1580,7 @@ def tt_parse(e, misc, kids, line):
     cur_no = s1 + s2 + 1
     cur = (0, 0)
     sets_odds = {}
+    set_tot = None
     for k in kids:
         mm = re.match(r"(\d+)", str(k.get("name", "")))
         if not mm or "сет" not in str(k.get("name", "")).lower():
@@ -1568,6 +1593,11 @@ def tt_parse(e, misc, kids, line):
         if no == cur_no:
             km = line.miscs.get(k["id"]) or {}
             cur = (int(km.get("score1") or 0), int(km.get("score2") or 0))
+            bt = 99
+            for fo, fu in TOTAL_PAIRS:         # тотал очков этого сета (если Фонбет его даёт)
+                o, u = fs.get(fo), fs.get(fu)
+                if o and u and o.get("v") and u.get("v") and o.get("pt") is not None and abs(o["v"] - 1.9) < bt:
+                    bt, set_tot = abs(o["v"] - 1.9), (float(o["pt"]), o["v"], u["v"])
     if cur == (0, 0) and len(pairs) > len(done):      # текущий сет может быть последним в comment
         cur = pairs[-1]
     fs = line.factors.get(e["id"], {})
@@ -1587,7 +1617,8 @@ def tt_parse(e, misc, kids, line):
             "done": done, "cur_no": cur_no, "cur": cur, "fin": bool(misc.get("fin")),
             "started": bool(done or any(cur) or s1 or s2)
                        or (misc.get("st1") != "notStarted" and "не начался" not in comment.lower()),
-            "p1": (fs.get(921) or {}).get("v"), "p2": (fs.get(923) or {}).get("v"), "sets_odds": sets_odds}
+            "p1": (fs.get(921) or {}).get("v"), "p2": (fs.get(923) or {}).get("v"), "sets_odds": sets_odds,
+            "set_tot": set_tot}
 
 
 def rel_seq(seq):
@@ -2555,6 +2586,10 @@ class TTScanner:
                 self.late_next(t)
             except Exception as e:
                 LOG.append(f"⚠️ по ходу сета: {e} {err_where(e)}")
+            try:
+                self.live_settot(t)
+            except Exception as e:
+                LOG.append(f"⚠️ тотал сета: {e} {err_where(e)}")
             if prev and sum(t["cur"]) <= 3 and (prev.get("cur_no") != t["cur_no"] or not prev.get("started")):
                 self.set_forecast(t)
             self.signals(t, prev)
@@ -3375,6 +3410,67 @@ class TTScanner:
                 + (" — мало" if st[0] < LAD_MIN else "")) if st else ""
         return f"🧮 Итог {key[1]}-й сет — {nm} {pct(d['p'])}: " + " · ".join(bits) + hist
 
+    def live_settot(self, t):
+        """🔥 Тотал очков в сете, который уже идёт: один прогноз на сет, пока счёт в сете от 3 до 14 очков.
+        Линия и кэф — Фонбета, если он даёт тотал сета; иначе обычная линия 18.5. Итог сверяется после сета."""
+        if not TT_SETTOT or not t.get("started") or t.get("fin"):
+            return
+        a, b = t["cur"]
+        if not (3 <= a + b <= 14) or max(a, b) >= 10:
+            return
+        sent = self.__dict__.setdefault("settot", {})
+        key = (t["id"], t["cur_no"])
+        if key in sent:
+            return
+        pr = t.get("pr") or {}
+        if pr.get("point") is None:
+            return
+        p = self.set_adjust(t, pr["point"])[2]
+        st = t.get("set_tot")
+        line, oo, ou = st if st else (TT_SETTOT_LINE, None, None)
+        po = tt_set_total_over(a, b, p, line)
+        side, ps, odd = ("ТБ", po, oo) if po >= 0.5 else ("ТМ", 1 - po, ou)
+        sent[key] = [side, line, ps, odd, None]
+        if len(sent) > 3000:
+            for x in list(sent)[:1000]:
+                sent.pop(x, None)
+        if ps < TT_SETTOT_MIN or (odd and odd < TT_FIRE_ODD):
+            sent[key][4] = "тихо"            # слабый или кэф мал — только в базу, итог тоже молча
+            return
+        oddtxt = f" @ {odd}" if odd else f" · брать от {max(TT_FIRE_ODD, round(1 / ps + 0.05, 2)):.2f}"
+        self.tg.send(f"🔥 {t['cur_no']}-й сет · ТОТАЛ ОЧКОВ {side} {line:g}{oddtxt} ({pct(ps)}) · 🧪 проба\n"
+                     f"🏓 {t['t1']} – {t['t2']} · сеты {t['s1']}:{t['s2']}, в сете {a}:{b}\n{t['league']}"
+                     + (" · ⚠️ договорные" if t["risky"] else ""), route="tt")
+
+    def settot_result(self, t, i, a, b):
+        st = self.__dict__.get("settot", {}).pop((t["id"], i), None)
+        if not st:
+            return
+        side, line, ps, odd, quiet = st
+        tot = a + b
+        ok = tot > line if side == "ТБ" else tot < line
+        try:
+            self.db.execute("CREATE TABLE IF NOT EXISTS settot_log(ts REAL, id INT, setno INT, side TEXT, line REAL, "
+                            "p REAL, odd REAL, sent INT, ok INT)")
+            self.db.execute("INSERT INTO settot_log VALUES(?,?,?,?,?,?,?,?,?)",
+                            (time.time(), t["id"], i, side, line, ps, odd, int(not quiet), int(ok)))
+            rows = self.db.execute("SELECT odd, ok FROM settot_log WHERE sent = 1 AND ts >= ?",
+                                   (time.time() - 7 * 86400,)).fetchall()
+            allr = self.db.execute("SELECT ok FROM settot_log WHERE ts >= ?", (time.time() - 7 * 86400,)).fetchall()
+        except sqlite3.Error:
+            rows, allr = [], []
+        if quiet:
+            return
+        wo = [(o, y) for o, y in rows if o]
+        roi = sum((o - 1) if y else -1 for o, y in wo) / len(wo) if wo else None
+        n_ok = sum(y for _, y in rows)
+        self.tg.send(f"{'✅' if ok else '❌'} 🔥 {i}-й сет · ТОТАЛ {side} {line:g} · {'ЗАШЛО' if ok else 'НЕ ЗАШЛО'}: "
+                     f"сет {a}:{b} = {tot} очк.\n🏓 {t['t1']} – {t['t2']}\n"
+                     f"Тотал сета за 7 дней: {n_ok} из {len(rows)} ({n_ok / len(rows):.0%})"
+                     + (f" · ROI {roi:+.0%}" if roi is not None else "")
+                     + (f" · все прогнозы (и молчаливые): {sum(x[0] for x in allr)} из {len(allr)}" if allr else ""),
+                     route="tt")
+
     def fire_result(self, t, i, a, b):
         """✅/❌ по 🔥-прогнозу на этот сет — сразу после сета, плюс общий счёт 🔥."""
         fp = self.__dict__.get("fire_pick", {}).pop((t["id"], i), None)
@@ -3405,6 +3501,7 @@ class TTScanner:
     def track_set(self, t, i, a, b):
         """Итог прогноза на сет: прошло или нет — сразу, как сет закончился."""
         self.fire_result(t, i, a, b)
+        self.settot_result(t, i, a, b)
         tr = self.track.get(t["id"])
         if not tr:
             return
