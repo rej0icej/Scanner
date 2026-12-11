@@ -1,104 +1,104 @@
 # Журнал за 6 часов (предупреждения и ошибки)
-Dec 11 13:41:57 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:42:02 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Грохсготт Йи – Ткаченко А · сеты 1:1, идёт 3-й · ⚠️ догово
-Dec 11 13:42:12 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:42:14 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:42:43 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Грохсготт Йи – Ткаченко А · сеты 2:1, идёт 4-й · ⚠️ догово
-Dec 11 13:42:50 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:43:08 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:43:08 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Выскоцил М – Кадерабек О · сеты 0:2, идёт 3-й · ⚠️ договор
-Dec 11 13:43:15 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:44:07 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: 'СТАВКА' _fire:3222 ← fire_next:3208 ← late_next:3654
-Dec 11 13:44:07 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Деревянко А – Рядинский Е · сеты 0:2, идёт 3-й · ⚠️ догово
-Dec 11 13:44:09 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: 'СТАВКА' _fire:3222 ← fire_next:3208 ← late_next:3654
-Dec 11 13:45:12 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:46:13 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Плохотнюк Н – Евтодий И · сеты 0:0, идёт 1-й · ⚠️ договорн
-Dec 11 13:46:23 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:46:29 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:46:38 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:47:08 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:48:32 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: 'СТАВКА' _fire:3222 ← fire_next:3208 ← late_next:3654
-Dec 11 13:48:37 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:48:57 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3201 ← late_next:3654
-Dec 11 13:49:26 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Плохотнюк Н – Евтодий И · сеты 0:1, идёт 2-й · ⚠️ договорн
-Dec 11 13:50:00 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Суриков В – Зеленский Р · сеты 0:1, идёт 2-й · ⚠️ договорн
-Dec 11 13:51:03 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: 'СТАВКА' _fire:3222 ← fire_next:3208 ← late_next:3654
-Dec 11 13:52:53 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Мельник О – Виватенко М · сеты 2:0, идёт 3-й · ⚠️ договорн
-Dec 11 13:53:37 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Плохотнюк Н – Евтодий И · сеты 0:1, идёт 2-й · ⚠️ договорн
-Dec 11 13:54:46 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: 'СТАВКА' _fire:3222 ← fire_next:3208 ← late_next:3654
-Dec 11 13:55:55 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Суриков В – Зеленский Р · сеты 0:2, идёт 3-й · ⚠️ договорн
-Dec 11 13:57:20 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Мельник О – Виватенко М · сеты 2:0, идёт 3-й · ⚠️ договорн
-Dec 11 14:00:06 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Суриков В – Зеленский Р · сеты 0:2, идёт 3-й · ⚠️ договорн
-Dec 11 14:00:39 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Карабанов Е – Ольховой Е · сеты 0:0, идёт 1-й · ⚠️ договор
-Dec 11 14:01:11 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Заволока Н – Гирявый В · сеты 0:0, идёт 1-й · ⚠️ договорны
-Dec 11 14:01:19 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Аккуратов А – Конобеев А · сеты 0:0, идёт 1-й · ⚠️ договор
-Dec 11 14:01:25 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Сердюк С – Луговский С · сеты 0:0, идёт 1-й · ⚠️ договорны
-Dec 11 14:01:51 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Лыман А – Мирошниченко С · сеты 0:0, идёт 1-й · ⚠️ договор
-Dec 11 14:03:40 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Лыман А – Мирошниченко С · сеты 0:0, идёт 1-й · ⚠️ договор
-Dec 11 14:03:43 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Заволока Н – Гирявый В · сеты 0:0, идёт 1-й · ⚠️ договорны
-Dec 11 14:03:47 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Плохотнюк Н – Евтодий И · сеты 1:2, идёт 4-й · ⚠️ договорн
-Dec 11 14:04:22 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Лыман А – Мирошниченко С · сеты 1:0, идёт 2-й · ⚠️ договор
-Dec 11 14:04:31 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: ⚠️ 🔥 следующий сет: 'СТАВКА' _fire:3222 ← fire_next:3208 ← late_next:3654
-Dec 11 14:04:32 compute-vm-2-2-15-hdd-1796803180505 python3[66353]: → TG[tt] (тихо, только в базу) 🏓 Заволока Н – Гирявый В · сеты 0:1, идёт 2-й · ⚠️ договорны
-Dec 11 14:09:45 compute-vm-2-2-15-hdd-1796803180505 python3[67383]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3202 ← late_next:3676
-Dec 11 14:11:33 compute-vm-2-2-15-hdd-1796803180505 python3[67383]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3202 ← late_next:3676
-Dec 11 14:12:35 compute-vm-2-2-15-hdd-1796803180505 python3[67383]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3202 ← late_next:3676
-Dec 11 14:13:52 compute-vm-2-2-15-hdd-1796803180505 python3[67383]: 14:13 ⚠️ ⚽ итог не отправлен: Плутон-про – Марс-про, последняя минута 0, прогноз был 43 мин назад
-Dec 11 14:14:41 compute-vm-2-2-15-hdd-1796803180505 python3[67383]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3202 ← late_next:3676
-Dec 11 14:39:58 compute-vm-2-2-15-hdd-1796803180505 python3[67383]: 14:39 ⚠️ ⚽ итог не отправлен: Юпитер-про – Плутон-про, последняя минута 0, прогноз был 35 мин назад
-Dec 11 14:43:22 compute-vm-2-2-15-hdd-1796803180505 python3[68057]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3202 ← late_next:3676
-Dec 11 14:46:20 compute-vm-2-2-15-hdd-1796803180505 python3[68057]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3202 ← late_next:3676
-Dec 11 14:47:40 compute-vm-2-2-15-hdd-1796803180505 python3[68057]: ⚠️ 🔥 следующий сет: unsupported operand type(s) for *: 'float' and 'NoneType' fire_next:3202 ← late_next:3676
-Dec 11 15:09:21 compute-vm-2-2-15-hdd-1796803180505 python3[68057]: 15:09 ⚠️ ⚽ итог не отправлен: Марс-про – Уран-про, последняя минута 0, прогноз был 39 мин назад
-Dec 11 15:19:45 compute-vm-2-2-15-hdd-1796803180505 python3[68057]: 15:19 ⚠️ ⚽ итог не отправлен: Кидс Тампа Брашов – Валений де Мунте, последняя минута 0, прогноз был 20 мин назад
-Dec 11 15:33:18 compute-vm-2-2-15-hdd-1796803180505 python3[69342]: ⚠️ 🔥 следующий сет: 'РИСК' _fire:3224 ← fire_next:3210 ← late_next:3677
-Dec 11 15:36:41 compute-vm-2-2-15-hdd-1796803180505 python3[69342]: ⚠️ 🔥 следующий сет: 'РИСК' _fire:3224 ← fire_next:3210 ← late_next:3677
-Dec 11 15:39:00 compute-vm-2-2-15-hdd-1796803180505 python3[69342]: 15:39 ⚠️ ⚽ итог не отправлен: Уран-про – Плутон-про, последняя минута 0, прогноз был 39 мин назад
-Dec 11 15:57:06 compute-vm-2-2-15-hdd-1796803180505 python3[70010]: ⚠️ 🔥 следующий сет: 'СТАВКА' _fire:3246 ← fire_next:3232 ← late_next:3698
-Dec 11 16:01:40 compute-vm-2-2-15-hdd-1796803180505 python3[70738]: ⚠️ 🔥 следующий сет: 'СТАВКА' _fire:3243 ← fire_next:3229 ← late_next:3708
-Dec 11 16:09:18 compute-vm-2-2-15-hdd-1796803180505 python3[71583]: 16:09 ⚠️ ⚽ итог не отправлен: Юпитер-про – Марс-про, последняя минута 0, прогноз был 39 мин назад
-Dec 11 16:15:01 compute-vm-2-2-15-hdd-1796803180505 python3[71835]: 16:15 ⚠️ ⚽ итог не отправлен: Ганнерс – Стенд Юнайтед, последняя минута 0, прогноз был 15 мин назад
-Dec 11 16:15:49 compute-vm-2-2-15-hdd-1796803180505 python3[72009]: 16:15 ⚠️ ⚽ итог не отправлен: Макотопонг Бахуми – Раматлаохл Могалаквена Юнайтед, последняя минута 0, прогноз был 16 мин назад
-Dec 11 16:30:09 compute-vm-2-2-15-hdd-1796803180505 python3[72009]: → TG[tt] (тихо, только в базу) 🏓 Мартюхин С – Михайлов Д · сеты 1:0, идёт 2-й · ⚠️ договорн
-Dec 11 16:30:30 compute-vm-2-2-15-hdd-1796803180505 python3[72918]: → TG[tt] (тихо, только в базу) 🏓 Мартюхин С – Михайлов Д · сеты 1:0, идёт 2-й · ⚠️ договорн
-Dec 11 16:32:54 compute-vm-2-2-15-hdd-1796803180505 python3[73158]: → TG[tt] (тихо, только в базу) 🏓 Мартюхин С – Михайлов Д · сеты 1:1, идёт 3-й · ⚠️ договорн
-Dec 11 16:35:39 compute-vm-2-2-15-hdd-1796803180505 python3[73462]: → TG[tt] (тихо, только в базу) 🏓 Мартюхин С – Михайлов Д · сеты 1:1, идёт 3-й · ⚠️ договорн
-Dec 11 16:37:58 compute-vm-2-2-15-hdd-1796803180505 python3[73462]: → TG[tt] (тихо, только в базу) 🏓 Мартюхин С – Михайлов Д · сеты 1:2, идёт 4-й · ⚠️ договорн
-Dec 11 16:43:47 compute-vm-2-2-15-hdd-1796803180505 python3[73462]: → TG[tt] (тихо, только в базу) 🏓 Мартюхин С – Михайлов Д · сеты 1:2, идёт 4-й · ⚠️ договорн
-Dec 11 16:44:52 compute-vm-2-2-15-hdd-1796803180505 python3[73462]: → TG[tt] (тихо, только в базу) 🏓 Мартюхин С – Михайлов Д · сеты 2:2, идёт 5-й · ⚠️ договорн
-Dec 11 16:52:38 compute-vm-2-2-15-hdd-1796803180505 python3[73462]: → TG[tt] (тихо, только в базу) 🏓 Ворожейкин А – Хуруджи А · сеты 0:0, идёт 1-й · ⚠️ договор
-Dec 11 16:55:11 compute-vm-2-2-15-hdd-1796803180505 python3[73462]: → TG[tt] (тихо, только в базу) 🏓 Ворожейкин А – Хуруджи А · сеты 1:0, идёт 2-й · ⚠️ договор
-Dec 11 16:57:06 compute-vm-2-2-15-hdd-1796803180505 python3[74498]: → TG[tt] (тихо, только в базу) 🏓 Ворожейкин А – Хуруджи А · сеты 1:0, идёт 2-й · ⚠️ договор
-Dec 11 16:58:05 compute-vm-2-2-15-hdd-1796803180505 python3[74724]: → TG[tt] (тихо, только в базу) 🏓 Ворожейкин А – Хуруджи А · сеты 1:0, идёт 2-й · ⚠️ договор
-Dec 11 16:58:15 compute-vm-2-2-15-hdd-1796803180505 python3[74724]: → TG[tt] (тихо, только в базу) 🏓 Ворожейкин А – Хуруджи А · сеты 2:0, идёт 3-й · ⚠️ договор
-Dec 11 17:03:36 compute-vm-2-2-15-hdd-1796803180505 python3[74724]: → TG[tt] (тихо, только в базу) 🏓 Лобанов А Ю – Корнеев Д · сеты 2:2, идёт 5-й · ⚠️ договорн
-Dec 11 17:06:00 compute-vm-2-2-15-hdd-1796803180505 python3[74724]: → TG[tt] (тихо, только в базу) 🏓 Стригуцкий Д – Львов Д · сеты 1:0, идёт 2-й · ⚠️ договорны
-Dec 11 17:08:01 compute-vm-2-2-15-hdd-1796803180505 python3[75529]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Мартюхин С · сеты 0:1, идёт 2-й · ⚠️ договорны
-Dec 11 17:09:08 compute-vm-2-2-15-hdd-1796803180505 python3[75825]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Мартюхин С · сеты 0:1, идёт 2-й · ⚠️ договорны
-Dec 11 17:11:29 compute-vm-2-2-15-hdd-1796803180505 python3[75825]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Мартюхин С · сеты 0:1, идёт 2-й · ⚠️ договорны
-Dec 11 17:12:53 compute-vm-2-2-15-hdd-1796803180505 python3[75825]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Мартюхин С · сеты 1:1, идёт 3-й · ⚠️ договорны
-Dec 11 17:15:11 compute-vm-2-2-15-hdd-1796803180505 python3[76399]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Мартюхин С · сеты 1:1, идёт 3-й · ⚠️ договорны
-Dec 11 17:18:46 compute-vm-2-2-15-hdd-1796803180505 python3[76399]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Мартюхин С · сеты 1:1, идёт 3-й · ⚠️ договорны
-Dec 11 17:19:24 compute-vm-2-2-15-hdd-1796803180505 python3[76399]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Мартюхин С · сеты 1:2, идёт 4-й · ⚠️ договорны
-Dec 11 17:24:04 compute-vm-2-2-15-hdd-1796803180505 python3[76399]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Мартюхин С · сеты 1:2, идёт 4-й · ⚠️ договорны
-Dec 11 17:30:25 compute-vm-2-2-15-hdd-1796803180505 python3[76399]: → TG[tt] (тихо, только в базу) 🏓 Попроцкий А – Петрушов С · сеты 1:1, идёт 3-й · ⚠️ договор
-Dec 11 17:31:55 compute-vm-2-2-15-hdd-1796803180505 python3[76399]: → TG[tt] (тихо, только в базу) 🏓 Попроцкий А – Петрушов С · сеты 1:1, идёт 3-й · ⚠️ договор
-Dec 11 17:32:30 compute-vm-2-2-15-hdd-1796803180505 python3[76399]: → TG[tt] (тихо, только в базу) 🏓 Попроцкий А – Петрушов С · сеты 1:2, идёт 4-й · ⚠️ договор
-Dec 11 17:36:09 compute-vm-2-2-15-hdd-1796803180505 python3[76399]: → TG[tt] (тихо, только в базу) 🏓 Попроцкий А – Петрушов С · сеты 1:2, идёт 4-й · ⚠️ договор
-Dec 11 17:52:01 compute-vm-2-2-15-hdd-1796803180505 python3[78585]: → TG[tt] (тихо, только в базу) 🏓 Петрушов С – Хуруджи А · сеты 0:1, идёт 2-й · ⚠️ договорны
-Dec 11 17:55:40 compute-vm-2-2-15-hdd-1796803180505 python3[78585]: → TG[tt] (тихо, только в базу) 🏓 Петрушов С – Хуруджи А · сеты 0:1, идёт 2-й · ⚠️ договорны
-Dec 11 17:56:17 compute-vm-2-2-15-hdd-1796803180505 python3[78585]: → TG[tt] (тихо, только в базу) 🏓 Петрушов С – Хуруджи А · сеты 1:1, идёт 3-й · ⚠️ договорны
-Dec 11 18:02:30 compute-vm-2-2-15-hdd-1796803180505 python3[78585]: → TG[tt] (тихо, только в базу) 🏓 Петрушов С – Хуруджи А · сеты 1:1, идёт 3-й · ⚠️ договорны
-Dec 11 18:26:46 compute-vm-2-2-15-hdd-1796803180505 python3[79539]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Михайлов Д · сеты 0:1, идёт 2-й · ⚠️ договорны
-Dec 11 18:27:39 compute-vm-2-2-15-hdd-1796803180505 python3[79539]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Михайлов Д · сеты 0:1, идёт 2-й · ⚠️ договорны
-Dec 11 18:28:21 compute-vm-2-2-15-hdd-1796803180505 python3[79539]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Михайлов Д · сеты 1:1, идёт 3-й · ⚠️ договорны
-Dec 11 18:32:50 compute-vm-2-2-15-hdd-1796803180505 python3[79539]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Михайлов Д · сеты 1:1, идёт 3-й · ⚠️ договорны
-Dec 11 18:34:01 compute-vm-2-2-15-hdd-1796803180505 python3[79539]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Михайлов Д · сеты 1:2, идёт 4-й · ⚠️ договорны
-Dec 11 18:36:45 compute-vm-2-2-15-hdd-1796803180505 python3[79835]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Михайлов Д · сеты 1:2, идёт 4-й · ⚠️ договорны
-Dec 11 18:38:10 compute-vm-2-2-15-hdd-1796803180505 python3[79835]: → TG[tt] (тихо, только в базу) 🏓 Андреев Б – Михайлов Д · сеты 1:2, идёт 4-й · ⚠️ договорны
-Dec 11 18:58:26 compute-vm-2-2-15-hdd-1796803180505 python3[80799]: → TG[tt] (тихо, только в базу) 🏓 Михайлов Д – Андреев Б · сеты 1:0, идёт 2-й · ⚠️ договорны
-Dec 11 18:58:52 compute-vm-2-2-15-hdd-1796803180505 python3[80799]: → TG[tt] (тихо, только в базу) 🏓 Михайлов Д – Андреев Б · сеты 2:0, идёт 3-й · ⚠️ договорны
-Dec 11 19:19:07 compute-vm-2-2-15-hdd-1796803180505 python3[80799]: 19:19 ⚠️ ⚽ итог не отправлен: Арабиан Фэлконс – Рималь Аль-Сахра, последняя минута 0, прогноз был 19 мин назад
+Dec 12 00:39:06 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: → TG[tt] (тихо, только в базу) 🏓 Власенко В – Гайсенюк Р · сеты 0:1, идёт 2-й · ⚠️ договорн
+Dec 12 00:39:08 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:39:08 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: → TG[tt] (тихо, только в базу) 🏓 Бондаренко А – Конобеев А · сеты 2:0, идёт 3-й · ⚠️ догово
+Dec 12 00:39:19 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:39:37 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:39:48 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: → TG[tt] (тихо, только в базу) 🏓 Власенко В – Гайсенюк Р · сеты 1:1, идёт 3-й · ⚠️ договорн
+Dec 12 00:40:21 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:40:26 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:40:29 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:40:53 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:41:22 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:41:25 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:41:52 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: → TG[tt] (тихо, только в базу) 🏓 Пархоменко Д – Головатюк Ю · сеты 2:0, идёт 3-й · ⚠️ догов
+Dec 12 00:42:03 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:42:36 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:43:00 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:43:05 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:43:16 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:43:35 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:43:51 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:43:56 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:44:16 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:44:25 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: → TG[tt] (тихо, только в базу) 🏓 Власенко В – Гайсенюк Р · сеты 1:2, идёт 4-й · ⚠️ договорн
+Dec 12 00:44:31 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:44:52 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:45:12 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:45:23 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:45:23 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: → TG[tt] (тихо, только в базу) 🏓 Корнеев Д – Денисов А В · сеты 0:0, идёт 1-й · ⚠️ договорн
+Dec 12 00:45:38 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:45:46 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:45:50 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:47:17 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:47:20 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:47:31 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:47:35 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:47:44 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:48:04 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:48:17 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:48:22 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:48:37 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: → TG[tt] (тихо, только в базу) 🏓 Власенко В – Гайсенюк Р · сеты 1:2, идёт 4-й · ⚠️ договорн
+Dec 12 00:49:00 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: → TG[tt] (тихо, только в базу) 🏓 Мошовский В – Кантаревич Д · сеты 1:0, идёт 2-й · ⚠️ догов
+Dec 12 00:49:04 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:49:04 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: → TG[tt] (тихо, только в базу) 🏓 Корнеев Д – Денисов А В · сеты 0:1, идёт 2-й · ⚠️ договорн
+Dec 12 00:49:24 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:49:45 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:51:18 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:51:24 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:51:45 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:51:50 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: → TG[tt] (тихо, только в базу) 🏓 Мошовский В – Кантаревич Д · сеты 1:0, идёт 2-й · ⚠️ догов
+Dec 12 00:52:46 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:53:23 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:53:49 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:54:14 compute-vm-2-2-15-hdd-1796803180505 python3[103548]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:55:11 compute-vm-2-2-15-hdd-1796803180505 python3[104953]: → TG[tt] (тихо, только в базу) 🏓 Корнеев Д – Денисов А В · сеты 1:1, идёт 3-й · ⚠️ договорн
+Dec 12 00:55:51 compute-vm-2-2-15-hdd-1796803180505 python3[104953]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:56:25 compute-vm-2-2-15-hdd-1796803180505 python3[104953]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:56:30 compute-vm-2-2-15-hdd-1796803180505 python3[104953]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:56:52 compute-vm-2-2-15-hdd-1796803180505 python3[104953]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:57:12 compute-vm-2-2-15-hdd-1796803180505 python3[104953]: → TG[tt] (тихо, только в базу) 🏓 Мошовский В – Кантаревич Д · сеты 1:1, идёт 3-й · ⚠️ догов
+Dec 12 00:57:45 compute-vm-2-2-15-hdd-1796803180505 python3[104953]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:58:06 compute-vm-2-2-15-hdd-1796803180505 python3[104953]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:58:14 compute-vm-2-2-15-hdd-1796803180505 python3[104953]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:59:30 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 00:59:34 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: → TG[tt] (тихо, только в базу) 🏓 Корнеев Д – Денисов А В · сеты 1:1, идёт 3-й · ⚠️ договорн
+Dec 12 00:59:55 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:00:21 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: → TG[tt] (тихо, только в базу) 🏓 Грубер Й – Орловский П · сеты 0:0, идёт 1-й · ⚠️ договорны
+Dec 12 01:00:22 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:00:24 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: → TG[tt] (тихо, только в базу) 🏓 Пархоменко Д – Головатюк Ю · сеты 0:0, идёт 1-й · ⚠️ догов
+Dec 12 01:00:28 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:00:30 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:01:14 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:01:20 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:01:27 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:02:05 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:02:06 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:02:16 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:02:29 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:03:07 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:03:09 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:03:23 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: → TG[tt] (тихо, только в базу) 🏓 Корнеев Д – Денисов А В · сеты 1:2, идёт 4-й · ⚠️ договорн
+Dec 12 01:03:23 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: ⚠️ тотал сета: '<' not supported between instances of 'NoneType' and 'float' live_settot:4184 ← process:3299
+Dec 12 01:03:57 compute-vm-2-2-15-hdd-1796803180505 python3[105280]: → TG[tt] (тихо, только в базу) 🏓 Васик П – Гаспарович Д · сеты 2:0, идёт 3-й · ⚠️ договорны
+Dec 12 01:09:38 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Собишек М – Червенка Ян · сеты 0:0, идёт 1-й · ⚠️ договорн
+Dec 12 01:10:08 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Пархоменко Д – Головатюк Ю · сеты 0:2, идёт 3-й · ⚠️ догов
+Dec 12 01:10:42 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Грубер Й – Орловский П · сеты 0:2, идёт 3-й · ⚠️ договорны
+Dec 12 01:13:13 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Пархоменко Д – Головатюк Ю · сеты 0:2, идёт 3-й · ⚠️ догов
+Dec 12 01:13:32 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Собишек М – Червенка Ян · сеты 0:1, идёт 2-й · ⚠️ договорн
+Dec 12 01:14:50 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Грубер Й – Орловский П · сеты 0:2, идёт 3-й · ⚠️ договорны
+Dec 12 01:17:10 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Собишек М – Червенка Ян · сеты 0:1, идёт 2-й · ⚠️ договорн
+Dec 12 01:20:09 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Козориз Д – Сидорчук А · сеты 0:0, идёт 1-й · ⚠️ договорны
+Dec 12 01:20:34 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Метелешко И – Бондаренко А · сеты 1:0, идёт 2-й · ⚠️ догов
+Dec 12 01:21:18 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Собишек М – Червенка Ян · сеты 1:1, идёт 3-й · ⚠️ договорн
+Dec 12 01:25:26 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Метелешко И – Бондаренко А · сеты 2:0, идёт 3-й · ⚠️ догов
+Dec 12 01:27:12 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Тужилин А – Резниченко Р · сеты 0:0, идёт 1-й · ⚠️ договор
+Dec 12 01:30:01 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Тужилин А – Резниченко Р · сеты 1:0, идёт 2-й · ⚠️ договор
+Dec 12 01:30:32 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Седлак-старший М – Дедек Й · сеты 0:0, идёт 1-й · ⚠️ догов
+Dec 12 01:32:55 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Седлак-старший М – Дедек Й · сеты 1:0, идёт 2-й · ⚠️ догов
+Dec 12 01:33:00 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Тужилин А – Резниченко Р · сеты 1:0, идёт 2-й · ⚠️ договор
+Dec 12 01:33:09 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Плишило В – Гайсенюк Р · сеты 0:1, идёт 2-й · ⚠️ договорны
+Dec 12 01:33:29 compute-vm-2-2-15-hdd-1796803180505 python3[105554]: → TG[tt] (тихо, только в базу) 🏓 Тужилин А – Резниченко Р · сеты 2:0, идёт 3-й · ⚠️ договор
 
 # Обновления и откаты
 2026-12-10 14:36 обновился 3f4874a → d59ee66, работает (ошибок за 2.5 мин: 4)
@@ -111,7 +111,7 @@ cdfda11 Table tennis learning: own weights and calibration for sets 2 and 3 (use
 657106b Table tennis 🔥: skip set numbers the base proves losing, and odds under 1.45
 
 # Сервер
- 19:33:02 up 2 days,  8:30,  2 users,  load average: 0.43, 0.31, 0.27
-/dev/vda1        14G  6.6G  7.3G  48% /
+ 01:33:31 up 2 days, 14:30,  2 users,  load average: 1.95, 1.81, 1.89
+/dev/vda1        14G  6.7G  7.3G  48% /
                total        used        free      shared  buff/cache   available
-Mem:            1966        1069         237           0         852         896
+Mem:            1966        1032         124           0        1002         934
